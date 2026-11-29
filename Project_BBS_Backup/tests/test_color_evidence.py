@@ -78,6 +78,3 @@ class ColorEvidenceTests(unittest.TestCase):
         for control in [b'\x1b[7m',b'\x1b[27m',b'\x1b[39;49;22m']:
             current=painted(control+b'text')[0]
             self.assertEqual(current.color_mask,(ALL,)*4)
-
-
-if __name__=='__main__':unittest.main()

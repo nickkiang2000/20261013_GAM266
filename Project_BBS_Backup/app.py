@@ -20,11 +20,11 @@ import issue_records
 from board_session import (ArticleStalled, BoardNavigationError, BoardSession, BoardTemporarilyClosed, BridgeNavigationError,
                            FALLBACK_HEIGHT, LINE_DOWN_INTERVAL, MIN_COMMAND_INTERVAL, PAGE_DOWN_INTERVAL,
                            StationRateLimit, TAIPEI, detect_rate_limit)
-from local_state import LOG_DIRECTORY, JobLog, load_preferences, load_rate_limits, save_preferences, save_rate_limits
+from local_state import LOG_DIRECTORY, private_directory, JobLog, load_preferences, load_rate_limits, save_preferences, save_rate_limits
 from manual_archive import check_ansi_target, prepare_ansi_article, store_ansi_article
 
 ROOT = Path(__file__).resolve().parent
-APP_VERSION = 'v2.28.8'
+APP_VERSION = 'v2.29.8'
 LOCAL_PORT = 18761
 TOKEN = secrets.token_urlsafe(32)
 REPAIR_KEY = secrets.token_bytes(32)
@@ -399,7 +399,7 @@ def archive_destination(root, site, board):
 
 def test_destination(site, board, aid, capture_mode, short_terminal):
     height = FALLBACK_HEIGHT if short_terminal else 100
-    return (ROOT / 'test-downloads' / f'{site}_{board}' / aid
+    return (private_directory(ROOT) / 'test-downloads' / f'{site}_{board}' / aid
             / f'{capture_mode or "line"}-{height}' / ('run-' + secrets.token_hex(6)))
 
 
@@ -471,6 +471,8 @@ def repair_article(data, *, commit):
             store_ansi_article(db, raw, post, folder, site, board, index, aid, save_article=save_article)
             try:
                 export_html(db, folder, issue_evidence=issue_records.log_evidence(db, LOG_DIRECTORY))
+                from archive_maintenance import close_manually_fulfilled_batches
+                close_manually_fulfilled_batches(db,folder)
             except (OSError, sqlite3.Error):
                 return {'index_url': None, 'folder': str(folder)}
         reader = secrets.token_urlsafe(24)
@@ -488,6 +490,8 @@ def publish_archive(db, folder, job=None, *, force=False):
     stats = {}
     evidence = issue_records.log_evidence(db, job.path.parent if job else LOG_DIRECTORY)
     issue_records.resolve_stale_index_issues(db, evidence)
+    resolved=issue_records.resolve_stale_ccns_local_issues(db,evidence,job.path.parent if job else LOG_DIRECTORY)
+    if job and resolved:job.event('ccns_local_issues_resolved',articles=resolved)
     count = export_html(db, folder, progress=export_progress, force=force, stats=stats,
                         issue_evidence=evidence)
     STATE['html_written'] = stats['written']
@@ -498,7 +502,15 @@ def publish_archive(db, folder, job=None, *, force=False):
                 'SELECT site,board,idx,aid,reason,attempts FROM article_issues ORDER BY site,board,idx,aid'):
             job.event('offline_issue', site=site, board=board, index=index, aid=aid,
                       reason=reason, attempts=attempts)
-        job.event('offline_records', unreadable=db.execute('SELECT count(*) FROM article_issues').fetchone()[0],
+        current_issues=db.execute('SELECT site,board,idx,aid FROM article_issues').fetchall()
+        readable_history=0
+        for issue_site,issue_board,issue_idx,issue_aid in current_issues:
+            post=stored_article(db,issue_site,issue_board,issue_aid) if issue_aid else None
+            if not issue_aid and issue_idx is not None:
+                candidates=db.execute('SELECT data FROM articles WHERE site=? AND board=? AND source_index=? LIMIT 2',(issue_site,issue_board,issue_idx)).fetchall()
+                if len(candidates)==1:post=json.loads(candidates[0][0])
+            readable_history+=bool(post and post.get('full_content') and post.get('capture_status')!='page_facsimile')
+        job.event('offline_records', unreadable=len(current_issues)-readable_history, readable_with_history=readable_history, history_issues=len(current_issues),
                   color_checks=db.execute('SELECT count(*) FROM color_line_checks').fetchone()[0],
                   unavailable=db.execute('SELECT count(*) FROM unavailable_articles').fetchone()[0])
     STATE['index_path'] = str(folder / 'index.html')
@@ -534,6 +546,7 @@ def export_existing(folder):
 
 
 def complete_capture(post):
+    if post.get('capture_status') == 'page_facsimile':return False
     coverage = post.get('ansi_coverage') or {}
     return (post.get('capture_version') == CAPTURE_VERSION and coverage.get('total', 0) > 0
             and coverage.get('matched') == coverage['total'])
@@ -669,6 +682,16 @@ def download_article(api, db, site, board, aid, *, source_index=None, existing=N
         if not has_metadata:
             post['headerless'] = True
     post['capture_version'] = CAPTURE_VERSION
+    if post.get('capture_status') == 'page_facsimile':
+        from archive_maintenance import save_fallback_diagnostic
+        diagnostic=save_fallback_diagnostic(site,board,aid,post)
+        with db:
+            issue_records.record(db,site,board,source_index,aid,'自動完整讀取待查；容錯資料僅供診斷，既有閱讀正文保留')
+        STATE['diagnostic_saved'] = STATE.get('diagnostic_saved',0)+1
+        STATE['unresolved'] = STATE.get('unresolved',0)+1
+        STATE['ansi_diagnostics']['diagnostic_file']=str(diagnostic)
+        show_issue(source_index,aid,'自動完整讀取待查；診斷已另存，閱讀正文維持原版本')
+        return 'diagnostic_saved', False
     verified = complete_capture(post)
     replacing_manual = bool(existing and existing.get('manual_ansi'))
     if replacing_manual:
@@ -751,15 +774,46 @@ def download_article(api, db, site, board, aid, *, source_index=None, existing=N
     return 'saved', verified
 
 
-def refresh_board_info(session, db, site, board, job, *, snapshot=None, capture_only=False):
+def sync_board_info_enabled(config):
+    if 'sync_board_info' in config:return bool(config['sync_board_info'])
+    return any(bool(config.get(k)) for k in ('refresh_board_info','refresh_title','refresh_pins','capture_entrance'))
+
+
+def refresh_board_info(session, db, site, board, job, *, snapshot=None, capture_only=False, update_title=True, update_pins=True):
     import board_metadata
     from PyPtt import command, lib_util
-    STATE['message'] = '正在更新看板標題與置底文章…'
+    STATE['message'] = '正在同步看板資訊…'
     if snapshot is None:
         snapshot = session.capture_board_metadata(board)
-        board_metadata.save(db, site, board, snapshot)
-        job.event('board_metadata', title=snapshot['title'], pins=len(snapshot['pins']), complete=True)
-    if capture_only:
+        if site=='CCNS':
+            from board_sync import sync_list_rows
+            def resolve_list_identity(index):
+                STATE['message']=f'同步看板資訊：核對列表識別（第 {index} 篇）…'
+                try:return session.get_post(board,index=index,query=True)
+                except DownloadStopped:raise
+                except Exception as exc:
+                    job.error('list_identity',exc)
+                    if not session.confirm_list(board):raise
+                    return None
+            stats=sync_list_rows(db,site,board,snapshot,check_stop=session.check_stop,resolve_identity=resolve_list_identity)
+            STATE.update(board_info_updated=stats['updated'],board_info_matched=stats['matched'],board_info_blank=stats['station_blank'],board_info_unmatched=len(stats['unmatched']),board_info_missing=stats['missing_rows'])
+            job.event('list_metadata_sync',**stats)
+        board_metadata.save_selected(db,site,board,snapshot,update_title=update_title,update_pins=update_pins)
+        STATE['board_info_error']=None
+        job.event('board_metadata', title=snapshot['title'], pins=len(snapshot['pins']), complete=True,updated_title=update_title,updated_pins=update_pins)
+    if capture_only or not update_pins:
+        return snapshot
+    if site == 'CCNS':
+        for pin in snapshot['pins']:
+            if stored_article(db,site,board,pin['aid']):continue
+            if STOP.is_set():raise DownloadStopped()
+            try:
+                outcome, verified=download_article(session,db,site,board,pin['aid'],source_index=pin['index'])
+                job.event('sticky_article',aid=pin['aid'],outcome=outcome,verified=verified)
+            except BoardNavigationError as exc:
+                if not session.recover_list_after_read_error(board):raise
+                record_failure(db,site,board,pin['index'],str(exc),article=True,aid=pin['aid'])
+                job.event('sticky_article',aid=pin['aid'],outcome='unreadable',reason=str(exc))
         return snapshot
     for pin in snapshot['pins']:
         if stored_article(db, site, board, pin['aid']): continue
@@ -870,6 +924,7 @@ def work(config):
             capture_mode = 'ccns_page'
         all_articles = mode == 'new' and config.get('all_articles', False)
         selected_indices = config.get('selected_indices')
+        sync_info=sync_board_info_enabled(config)
         job.event('start', version=APP_VERSION, site=site, board=board, capture_version=CAPTURE_VERSION,
                   mode=mode, requested_aid=config.get('aid') or None,
                   requested_start=config.get('start') if mode == 'new' else None,
@@ -878,7 +933,7 @@ def work(config):
                   requested_capture_mode=capture_mode,
                   backup_mode=backup_mode if mode == 'new' else None,
                   all_articles=all_articles, selected_indices=selected_indices, terminal_height=height,
-                  refresh_board_info=bool(config.get('refresh_board_info')),
+                  sync_board_info=sync_info,
                   local_count=STATE['local_count'], before_read_seconds=BEFORE_READ_SECONDS,
                   between_items_seconds=BETWEEN_ITEMS_SECONDS, min_command_seconds=MIN_COMMAND_INTERVAL,
                   line_down_seconds=LINE_DOWN_INTERVAL, page_down_seconds=PAGE_DOWN_INTERVAL,
@@ -888,9 +943,13 @@ def work(config):
         STATE['message'] = f'正在登入 {site}…'
         if site == 'CCNS':
             from ccns_session import CCNSSession
-            api = session = CCNSSession(event=job.event)
+            def station_event(event,**details):
+                job.event(event,**details)
+                if event=='ccns_board_scan':
+                    STATE.update(board_info_scanned=details['scanned'],board_info_total=details['total'],message=f"同步看板資訊：列表盤點 {details['scanned']}／{details['total']}")
+            api = session = CCNSSession(event=station_event)
             height = 24
-            config['refresh_board_info'] = False
+            session.capture_entrance = sync_info
         else:
             api = PyPtt.API(host=getattr(PyPtt.HOST, SITES[site]), log_level=PyPtt.LogLevel.SILENT,
                             check_update=False, verify_ssl=True, screen_height=height)
@@ -923,17 +982,31 @@ def work(config):
             result = 'stopped'
             STATE['message'] = '已中止。'
             return
+        if sync_info:
+            try:
+                pages=run_station(lambda: session.capture_board_entrance(board))
+                from screen_backup import save_entrance
+                digest=save_entrance(db,site,board,pages)
+                STATE['entrance_status']=session.entrance_status
+                job.event('board_entrance',pages=len(pages),digest=digest,status=session.entrance_status)
+            except DownloadStopped:raise
+            except Exception as entrance_error:
+                job.error('board_entrance',entrance_error)
+                job.event('board_entrance_failed',reason=str(entrance_error),view=str(getattr(session,'view','unknown')),verified_list=bool(session.confirm_list(board)),diagnostic=getattr(entrance_error,'entrance_diagnostics',None))
+                STATE['entrance_status']='failed'
+                if not session.confirm_list(board):raise
         board_snapshot = None
-        if mode != 'test' and config.get('refresh_board_info'):
+        if mode != 'test' and sync_info:
             stage = 'board_metadata'
             stage_started = time.monotonic()
-            STATE['message'] = '正在更新看板標題與置底快照…'
+            STATE.update(phase='board_info',message='正在同步看板資訊：列表盤點…')
             try:
                 board_snapshot = run_station(lambda: refresh_board_info(session, db, site, board, job, capture_only=True))
             except DownloadStopped:
                 raise
             except Exception as metadata_error:
                 job.error('board_metadata', metadata_error)
+                job.event('board_metadata_failure',reason=str(metadata_error),capture=getattr(metadata_error,'capture_diagnostics',None))
                 STATE['board_info_error'] = type(metadata_error).__name__
                 # Continue only from a verified list; never send article keys blindly.
                 if not session.confirm_list(board): raise
@@ -1089,6 +1162,7 @@ def work(config):
             existing = stored_article(db, site, board, aid) if aid and not wrong_index else None
             if site == 'CCNS' and existing and 'ccns_sticky' in query:
                 existing['ccns_sticky'] = query['ccns_sticky']
+                existing['push_number'] = query.get('push_number')
                 with db:
                     db.execute('UPDATE articles SET data=? WHERE site=? AND board=? AND aid=?',
                                (json.dumps(existing,ensure_ascii=False),site,board,aid))
@@ -1124,6 +1198,8 @@ def work(config):
                     outcome = 'reused_local'
                     if existing.get('manual_ansi'):
                         details['manual_backup'] = True
+                        details['read_performed'] = False
+                        STATE['message'] = f'編號 {idx}：沿用人工正文，本次未執行自動讀取'
                 else:
                     STATE['resumed_verified'] = STATE.get('resumed_verified', 0) + 1
                     outcome = 'verified_earlier_in_batch'
@@ -1175,7 +1251,7 @@ def work(config):
                         details['stalled_line'] = exc.line
                 else:
                     details.update(coverage=STATE.get('ansi_coverage', {}), capture=STATE['ansi_diagnostics'])
-                    added = True
+                    added = outcome != 'diagnostic_saved'
                 body_seconds = round(time.monotonic() - stage_started, 3)
             STATE['scanned'] += 1
             items_since_rest += 1
@@ -1204,7 +1280,7 @@ def work(config):
                     db.execute('UPDATE batch_ranges SET completed=1 WHERE site=? AND board=?', (site, board))
                 STATE['message'] = (f'本次範圍處理完畢，{deferred_open} 篇讀取待查。可用「單篇測試修正」重試。'
                                     if deferred_open else '本次範圍處理完畢。')
-        if config.get('refresh_board_info') and result not in ('stopped', 'failed', 'disconnected') and not STOP.is_set():
+        if sync_info and result not in ('stopped', 'failed', 'disconnected') and not STOP.is_set():
             stage = 'board_metadata'
             stage_started = time.monotonic()
             try:
@@ -1213,6 +1289,7 @@ def work(config):
                 raise
             except Exception as metadata_error:
                 job.error('board_metadata', metadata_error)
+                job.event('board_metadata_failure',reason=str(metadata_error),capture=getattr(metadata_error,'capture_diagnostics',None))
                 STATE['board_info_error'] = type(metadata_error).__name__
                 STATE['message'] += '\n看板資訊或置底更新未完成，既有正文保留。'
     except DownloadStopped:
@@ -1339,7 +1416,7 @@ def work(config):
                       reused_local=STATE.get('reused_local', 0),
                       resumed=STATE.get('resumed_verified', 0), unresolved=STATE['unresolved'],
                       unavailable=STATE.get('unavailable', 0), kept_previous=STATE.get('kept_previous', 0),
-                      manual_replaced=STATE.get('manual_replaced', 0), sticky_saved=STATE.get('sticky_saved',0),
+                      diagnostic_saved=STATE.get('diagnostic_saved',0), manual_replaced=STATE.get('manual_replaced', 0), sticky_saved=STATE.get('sticky_saved',0),
                       exported=STATE.get('exported', 0), result=result)
         STATE.update(running=False, phase='done', result=result)
 
@@ -1365,7 +1442,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ('/downloader-guide.html', '/ReadMe.html', '/help.html'):
             return self.reply(200, (ROOT / 'downloader-guide.html').read_text(encoding='utf-8'), 'text/html')
         if self.path == '/status':
-            return self.reply(200,json.dumps({**STATE, 'rate_limits': active_rate_limits()},ensure_ascii=False))
+            return self.reply(200,json.dumps({**STATE, 'version': APP_VERSION, 'source_version': source_version(), 'rate_limits': active_rate_limits()},ensure_ascii=False))
         if self.path == '/preferences':
             return self.reply(200,json.dumps(load_preferences(),ensure_ascii=False))
         reader = re.fullmatch(
@@ -1392,6 +1469,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/preferences':
                 save_preferences(data)
                 return self.reply(200,'{}')
+            if self.path == '/shutdown':
+                with LOCK:
+                    if STATE['running']:return self.reply(409,json.dumps({'error':'請先停止任務並等候離線頁面建立完成'}))
+                    STOP.set()
+                    STATE['running']=True
+                    STATE['message']='程式正在結束'
+                    self.reply(200,'{}')
+                    threading.Thread(target=self.server.shutdown,daemon=True).start()
+                return
             if self.path == '/stop':
                 STOP.set()
                 return self.reply(200,'{}')
@@ -1434,11 +1520,11 @@ class Handler(BaseHTTPRequestHandler):
                     aid = data['aid'].strip().removeprefix('#') if isinstance(data['aid'], str) else ''
                     if not re.fullmatch(r'[A-Za-z0-9_-]{8}', aid):
                         raise ValueError()
+                data['sync_board_info']=sync_board_info_enabled(data)
                 data['aid'] = aid
                 data['new_batch'] = mode == 'new'
                 data['short_terminal'] = bool(aid) and data.get('short_terminal') == 'on'
                 if site == 'CCNS':
-                    data['refresh_board_info'] = False
                     data['short_terminal'] = bool(aid)
                     data['capture_mode'] = 'page'
                 if mode == 'test':
@@ -1492,9 +1578,9 @@ class Handler(BaseHTTPRequestHandler):
                              batch_total=0, batch_start=None, batch_end=None, direction=None, phase='prepare', selected_indices=None,
                              exported=0, export_total=0, index_path=None, index_url=None, log_path=None,
                              resumed_verified=0, local_count=None, updated=0, issues=[], folder=str(folder),
-                             unavailable=0, kept_previous=0, board_info_error=None, sticky_saved=0, reused_local=0, html_written=0,
+                             unavailable=0, kept_previous=0, entrance_status=None, board_info_error=None,board_info_scanned=0,board_info_total=0,board_info_updated=None,board_info_matched=None,board_info_blank=None,board_info_unmatched=None,board_info_missing=None, sticky_saved=0, reused_local=0, html_written=0,
                              result=None, wait_kind=None, wait_until=None,
-                             manual_replaced=0, task_id=secrets.token_urlsafe(12),
+                             manual_replaced=0, facsimile_saved=0, diagnostic_saved=0, task_id=secrets.token_urlsafe(12),
                              operation=('test' if mode == 'test' else 'download') if self.path == '/start' else 'export')
                 STOP.clear()
                 threading.Thread(target=target,args=args,daemon=True).start()
@@ -1520,6 +1606,22 @@ def create_server():
         return LocalHTTPServer(('127.0.0.1', 0), Handler)
 
 
+def source_version():
+    try:
+        match=re.search(r"^APP_VERSION = '([^']+)'",Path(__file__).read_text(encoding='utf-8'),re.M)
+        return match[1] if match else APP_VERSION
+    except OSError:return APP_VERSION
+
+
+def existing_runtime_version(url):
+    from urllib.request import urlopen
+    try:
+        with urlopen(url+'/',timeout=2) as response:html=response.read().decode('utf-8')
+        match=re.search(r'<span class="version">([^<]+)</span>',html)
+        return match[1] if match else '未知版本'
+    except (OSError,ValueError):return '未知版本'
+
+
 def existing_downloader_url():
     from urllib.request import urlopen
     url=f'http://127.0.0.1:{LOCAL_PORT}'
@@ -1534,6 +1636,9 @@ def existing_downloader_url():
 def main():
     existing=existing_downloader_url()
     if existing:
+        running_version=existing_runtime_version(existing)
+        if running_version!=APP_VERSION:
+            print(f'版本不同：背景執行中為 {running_version}，本次啟動為 {APP_VERSION}。請在任務結束後關閉原程式，再啟動新版。',flush=True)
         print('程式已在執行，沿用現有視窗；不停止下載或離線更新：',existing,flush=True)
         webbrowser.open(existing)
         return
@@ -1551,6 +1656,7 @@ def serve_local_app():
     webbrowser.open(url)
     try: server.serve_forever()
     except KeyboardInterrupt: STOP.set()
+    finally:server.server_close()
 
 
 if __name__ == '__main__':main()

@@ -31,8 +31,9 @@ input:disabled, select:disabled { opacity: .5; }
 .form-row { display: grid; grid-column: 1 / -1; gap: 9px; align-items: start; }
 .login-fields { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .scan-fields { grid-template-columns: minmax(0, 1.22fr) minmax(0, .86fr) minmax(0, 1fr) minmax(0, 1.24fr); }
-.backup-fields { grid-template-columns: minmax(0, 2.25fr) minmax(0, 1fr) minmax(0, .75fr); }
-.board-refresh { white-space: normal; display: flex; align-items: center; gap: .3em; align-self: end; min-height: 35px; }
+.backup-fields { align-items: end; grid-template-columns: minmax(0, 2.25fr) minmax(0, 1fr) minmax(6em, .75fr); }
+.board-updates { display: grid; gap: 3px; align-self: end; min-width: 0; }
+.board-refresh { white-space: normal; display: flex; align-items: center; gap: .3em; align-self: end; min-height: 22px; }
 .board-refresh span { white-space: nowrap; }
 .board-refresh input { flex: 0 0 auto; margin: 0; }
 .form-row label { grid-column: auto; }
@@ -105,19 +106,19 @@ html[data-theme="light"] .notice { background: #fff; color: #172b3d; }
     form, section { padding: 10px; }
 }
 @media (max-width: 600px) {
-    .backup-fields { grid-template-columns: 1fr; }
+    .backup-fields { align-items: end; grid-template-columns: 1fr; }
     .login-fields, .scan-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .repair-search { grid-template-columns: minmax(0, 1fr) auto; }
     .repair-search label:last-child { grid-column: 1 / -1; }
 }
 @media (max-width: 430px) {
-    .backup-fields { grid-template-columns: minmax(0, 1fr); }
+    .backup-fields { align-items: end; grid-template-columns: minmax(0, 1fr); }
     label { grid-column: span 3; }
     .download-actions { grid-template-columns: 1fr; }
 }
 </style>
 <header class="heading"><h1>BBS文章備份程式</h1><div class="heading-actions">
-<span class="version">__APP_VERSION__</span>
+<span class="version">__APP_VERSION__</span><button id="shutdown-app" type="button" title="僅在沒有下載或重整任務時結束程式">結束程式</button><p id="version-warning" hidden></p>
 <a href="downloader-guide.html" target="_blank" rel="noopener">操作說明與紀錄</a>
 <button type="button" id="desktop-toggle" aria-pressed="false">啟用桌面通知</button>
 <button type="button" id="theme-toggle" aria-pressed="true">切換淺色</button></div></header>
@@ -149,7 +150,9 @@ html[data-theme="light"] .notice { background: #fff; color: #172b3d; }
         </div>
     </label>
     <label>下載方式<select name="backup_mode"><option value="fill">補齊備份</option><option value="recheck">重新核對</option></select></label>
-    <label class="board-refresh"><input type="checkbox" name="refresh_board_info" checked> <span>更新標題<br>／置底文</span></label>
+    <div class="board-updates">
+        <label class="board-refresh"><input type="checkbox" name="sync_board_info" checked title="同步看板標題、置底與靜態進版畫面；CCNS 另盤點全板推文數，僅在標題無法直接對應時核對 AID，保留核對快取。"><span>看板資訊<br>同步</span></label>
+    </div>
 </div>
 <p id="ccns-note" hidden></p>
 <div class="download-actions wide">
@@ -366,7 +369,8 @@ function showResult(state) {
     if (state.batch_total) summary.push(`網站掃描 ${state.scanned}／${state.batch_total}`);
     if (state.updated) summary.push(`已更新 ${state.updated} 篇`);
     if (state.reused_local) summary.push(`沿用本機 ${state.reused_local} 篇`);
-    if (state.ansi_review) summary.push(`待核色 ${state.ansi_review} 篇`);
+    if (state.diagnostic_saved) summary.push(`診斷另存 ${state.diagnostic_saved} 筆（正文未更新）`);
+    if (state.ansi_review) summary.push(`配色／接合待核對 ${state.ansi_review} 篇`);
     if (state.unresolved) summary.push(`待查 ${state.unresolved} 筆`);
     if (state.unavailable) summary.push(`刪除、鎖定或無正文 ${state.unavailable} 筆`);
     if (state.index_path) summary.push(`離線 HTML ${state.exported} 篇`);
@@ -414,10 +418,20 @@ document.getElementById('close-notice').onclick = () => {
 window.addEventListener('focus', updateDesktopToggle);
 updateDesktopToggle();
 
+document.getElementById('shutdown-app').onclick = async () => {
+    const response = await fetch('/shutdown', {method:'POST', headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:'{}'});
+    if (!response.ok) { alert('請先停止任務並等候離線頁面建立完成，再結束程式。'); return; }
+    document.getElementById('shutdown-app').disabled = true;
+    document.getElementById('shutdown-app').textContent = '程式已結束，可關閉網頁';
+};
+
+function boardUpdateOptions() {
+    return {sync_board_info: form.elements.sync_board_info.checked};
+}
+
 function updateFormSummary() {
     const ccns = form.elements.site.value === 'CCNS';
     form.elements.board.pattern = ccns ? '[A-Za-z0-9_.\\-]{1,30}' : '[A-Za-z0-9_\\-]{1,30}';
-    form.elements.refresh_board_info.disabled = ccns;
     form.elements.test_capture_mode.disabled = ccns;
     form.elements.test_short_terminal.disabled = ccns;
     document.getElementById('ccns-note').hidden = true;
@@ -469,8 +483,8 @@ function updateFormSummary() {
     const testMode = ccns ? 'ccns_page' : test_capture_mode.value;
     const testMethod = ccns ? 'CCNS 逐頁核對' : testMode === 'page' ? '逐頁（Page Down）' : '逐行 ↓';
     const destination = testAid && board.value
-        ? `test-downloads/${site.value}_${board.value}/${testAid}/${ccns ? 'page' : testMode}-${height}/`
-        : 'test-downloads/';
+        ? `private/test-downloads/${site.value}_${board.value}/${testAid}/${ccns ? 'page' : testMode}-${height}/`
+        : 'private/test-downloads/';
     setText('test-summary', `${testMethod} · ${height} 列 · 每次在 ${destination} 建立新測試目錄。`);
     showResumeSummary();
 }
@@ -730,7 +744,8 @@ repairPreview.onclick = () => runRepair(async () => {
     if (revision !== repairRevision) return;
     repairDraft = {...payload, ticket: result.ticket};
     const encoding = result.decode_replacements ? `\n${result.decode_replacements} 處無法解碼，原始檔會保留。` : '';
-    setText('repair-preview-text', `${file.name} · ${result.title}\n匯入 ${repairLabel(target)}\n${result.folder}${encoding}`);
+    const provenance = result.source_board ? `\n原始來源板：${result.source_board} → 備份目標板：${result.target_board}${result.forwarded ? '（轉錄文章，保留原標頭）' : ''}` : '';
+    setText('repair-preview-text', `${file.name} · ${result.title}\n匯入 ${repairLabel(target)}\n${result.folder}${encoding}${provenance}`);
 });
 repairConfirm.onclick = () => runRepair(async () => {
     if (!repairDraft) return;
@@ -757,6 +772,7 @@ form.addEventListener('submit', event => {
     updateFormSummary();
     if (!form.reportValidity()) return;
     const data = Object.fromEntries(new FormData(form));
+    Object.assign(data, boardUpdateOptions());
     data.folder = rootFolder(data.folder);
     form.elements.password.value = '';
     for (const key of ['test_aid', 'test_capture_mode', 'test_short_terminal', 'repair_root']) delete data[key];
@@ -768,7 +784,7 @@ resume.onclick = () => {
     const {site, board, folder, user, password} = form.elements;
     if (![board, folder, user, password].every(field => field.reportValidity())) return;
     send('/start', {mode: 'resume', site: site.value, board: board.value, folder: rootFolder(folder.value),
-        user: user.value, password: password.value});
+        user: user.value, password: password.value, ...boardUpdateOptions()});
     password.value = '';
 };
 testButton.onclick = () => {
@@ -850,12 +866,21 @@ async function refresh() {
     setText('unchanged-count', state.skipped ?? 0);
     setText('updated-count', state.updated ?? 0);
     setText('color-count', state.ansi_review ?? 0);
+    const versionWarning = document.getElementById('version-warning');
+    versionWarning.hidden = !state.version || !state.source_version || state.version === state.source_version;
+    versionWarning.textContent = `背景版本 ${state.version}，磁碟版本 ${state.source_version}。請在任務完成後結束舊程式，再開啟新版。`;
     const review = [];
     if (state.resumed_verified) review.push(`沿用 ${state.resumed_verified} 篇`);
     if (state.unresolved) review.push(`文章待查 ${state.unresolved} 筆`);
     if (state.unavailable) review.push(`刪除、鎖定或無正文 ${state.unavailable} 筆`);
+    if (state.diagnostic_saved) review.push(`診斷另存 ${state.diagnostic_saved} 筆（正文未更新）`);
     if (state.manual_replaced) review.push(`人工備份替換 ${state.manual_replaced} 篇`);
     if (state.sticky_saved) review.push(`新增置底正文 ${state.sticky_saved} 篇`);
+    if (state.entrance_status === 'not_configured') review.push('站方尚未設定進版畫面（備忘錄）');
+    if (state.entrance_status === 'failed') review.push('進版畫面擷取待查，既有版本保留');
+    if (state.entrance_status === 'not_present') review.push('本次進板未出現可擷取的進版畫面');
+    if (state.entrance_status === 'saved') review.push('進版畫面已保存');
+    if (state.board_info_matched != null) review.push(`看板資訊：已核對 ${state.board_info_matched} 篇，推文欄空白 ${state.board_info_blank} 篇，身分待核對 ${state.board_info_unmatched} 篇，列表未取得 ${state.board_info_missing} 篇`);
     if (state.board_info_error) review.push('看板資訊／置底待更新');
     if (state.kept_previous) review.push(`保留舊備份 ${state.kept_previous} 篇`);
     if (state.ansi_review) review.push(`本批配色待核對 ${state.ansi_review} 篇`);

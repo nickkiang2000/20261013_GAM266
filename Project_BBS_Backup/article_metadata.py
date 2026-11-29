@@ -10,7 +10,7 @@ MONTHS = {name: i for i, name in enumerate('Jan Feb Mar Apr May Jun Jul Aug Sep 
 
 
 def author_id(author):
-    return str(author or '').split('(', 1)[0].strip()
+    return re.split(r'[（(]', str(author or ''), maxsplit=1)[0].strip()
 
 
 def parse_date(value):
@@ -50,16 +50,25 @@ def posting_date(post, body='', *, site='', board='', aid=''):
     # A forwarded header deeper in the body is never used as the posting date.
     rows = str(body or '').lstrip('\ufeff\r\n').splitlines()
     if len(rows) >= 3:
-        author = re.fullmatch(r'作者\s*[:：]\s*(.*?)\s+看板\s*[:：]\s*(\S+)\s*', rows[0])
-        title = re.fullmatch(r'標題\s*[:：]\s*(.*?)\s*', rows[1])
-        date = re.fullmatch(r'時間\s*[:：]\s*(.*?)\s*', rows[2])
+        author = re.fullmatch(r'\s*作者\s*[:：]?\s*(.*?)\s+(?:看板|站內)\s*[:：]?\s*(\S+)\s*', rows[0])
+        title = re.fullmatch(r'\s*標題\s*[:：]?\s*(.*?)\s*', rows[1])
+        date = re.fullmatch(r'\s*時間\s*[:：]?\s*(.*?)\s*', rows[2])
+        manual=post.get('manual_ansi') or {}
+        verified_source=(site=='CCNS' and manual.get('forwarded') and manual.get('identity_from_filename')
+                         and manual.get('target_board','').casefold()==board.casefold()
+                         and author and manual.get('source_board','').casefold()==author.group(2).casefold())
         if (author and title and date and board and post.get('author') and post.get('title')
-                and author.group(2).casefold() == board.casefold()
+                and (author.group(2).casefold() == board.casefold() or verified_source)
                 and author_id(author.group(1)) == author_id(post['author'])
-                and title.group(1) == str(post['title']).strip()):
+                and title.group(1) == str(post.get('original_header_title') or post['title']).strip()):
             value = parse_date(date.group(1))
             if value: return result(value, '正文首部時間（已核對作者、看板與標題）')
     month_day = list_month_day(post.get('list_date'))
+    annotation=post.get('date_annotation') or {}
+    if annotation.get('kind')=='user_confirmed_neighbor_year':
+        inferred=parse_date(annotation.get('date'))
+        if inferred and month_day==(inferred.month,inferred.day) and len(annotation.get('references',[]))==2:
+            return result(inferred,'年份依相鄰文章推定（人工確認）')
     if site in ('PTT', 'PTT2') and re.fullmatch(r'[0-9A-Za-z_-]{8}', aid):
         # Inverse of the locally installed PyPtt.lib_util.get_aid_from_url.
         stamp = 0
@@ -97,5 +106,5 @@ def list_cells(index, post, title, body='', *, site='', board='', aid='', sticky
     manual = '<small class="manual-label">（人工備份）</small>' if post.get('manual_ansi') else ''
     marker = '' if not post or re.match(r'^\s*(?:re\s*:|r:)', str(title), re.I) else '<span class="topic-mark">□</span> '
     return ('<span class="entry-meta">' + number + push_cell(post) + '<span class="entry-date" title="' + escape(source, quote=True) + '">' + escape(date) + '</span>'
-            + '<span class="entry-author" title="' + escape(str(post.get('author') or '—'), quote=True) + '">' + escape(str(post.get('author') or '—')) + '</span>'
-            + '</span><span class="entry-title">' + marker + escape(str(title)) + manual + '</span>')
+            + '<span class="entry-author" title="' + escape(author_id(post.get('author')) or '—', quote=True) + '">' + escape(author_id(post.get('author')) or '—') + '</span>'
+            + '</span><span class="entry-title" title="' + escape(str(title),quote=True) + '"><span class="entry-title-text">' + marker + escape(str(title)) + '</span>' + manual + '</span>')

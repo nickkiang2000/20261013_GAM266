@@ -1,11 +1,11 @@
 """Synthetic CCNS protocol, numbered-screen and application regression tests."""
+
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 import json
 import tempfile
 import unittest
-
 import app
 import archive
 import ccns_session as c
@@ -167,10 +167,9 @@ class SessionTests(unittest.TestCase):
             return result
         session._command=command
         with patch('ccns_session.save_reading_capture',return_value=None) as capture:
-            with self.assertRaises(c.CCNSError):session.read_colored_post('B.A.95','Sample01')
+            with self.assertRaises(c.CCNSError):session.read_colored_post('B.A.95','Sample01',_retry_line=False)
             self.assertEqual(capture.call_count,1)
             self.assertTrue(all(c.page_extent(item['screen']) for item in capture.call_args.args[3]))
-
 
 
 class BatchSession(c.CCNSSession):
@@ -255,8 +254,6 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(len(session.sent),2)
 
 
-
-
 class LoginNavigationRegressionTests(unittest.TestCase):
     def test_default_boards_selection_needs_no_new_redraw(self):
         class MenuSession(c.CCNSSession):
@@ -305,8 +302,6 @@ class LoginNavigationRegressionTests(unittest.TestCase):
         self.assertNotIn('y\r',session.sent)
 
 
-
-
 class ListRefreshRegressionTests(unittest.TestCase):
     def test_end_page_down_and_same_index_require_explicit_redraw(self):
         class ListSession(ScriptedSession):
@@ -336,8 +331,6 @@ class ListRefreshRegressionTests(unittest.TestCase):
         self.assertEqual(session.sent,[])
 
 
-
-
 class QueryPermissionRegressionTests(unittest.TestCase):
     def test_permission_notice_is_not_mistaken_for_missing_reply(self):
         class DeniedSession(ScriptedSession):
@@ -352,8 +345,6 @@ class QueryPermissionRegressionTests(unittest.TestCase):
         with self.assertRaisesRegex(c.CCNSError,'權限不足'):session.get_post('B.A.95',index=30,query=True)
         self.assertTrue(session.confirm_list('B.A.95'))
         self.assertNotIn('\x1b[C',session.sent)
-
-
 
 
 class IndentedHeaderRegressionTests(unittest.TestCase):
@@ -381,8 +372,6 @@ class IndentedHeaderRegressionTests(unittest.TestCase):
         term.feed(frame([' '+line for line in article()[:3]],footer(1,1,1,3,100)))
         pages.add(term)
         with self.assertRaises(c.CCNSError):pages.post('Sample01',30,'Other')
-
-
 
 
 class StickyAndForwardedTests(unittest.TestCase):
@@ -430,8 +419,6 @@ class StickyAndForwardedTests(unittest.TestCase):
             self.assertEqual(db.execute('select body,data from articles order by source_index').fetchall(),original)
 
 
-
-
 class OldArticleEndingTests(unittest.TestCase):
     def test_zero_start_footer_is_normalized_and_checked_against_visible_lines(self):
         term=c.Terminal();pages=c.NumberedPages()
@@ -470,8 +457,6 @@ class OldArticleEndingTests(unittest.TestCase):
         self.assertEqual(session.pages,2)
         self.assertEqual(post['ansi_coverage'],dict(matched=25,total=25))
         self.assertEqual(post['full_content'],'\n'.join(article()[:25]))
-
-
 
 
 class QueryRecoveryTests(unittest.TestCase):
@@ -554,15 +539,11 @@ class QueryRecoveryTests(unittest.TestCase):
             with closing(app.database(Path(tmp))) as db:self.assertEqual(db.execute('select completed from batch_ranges').fetchone()[0],0)
 
 
-
-
 class QueryCodeBoundaryTests(unittest.TestCase):
     def test_partial_code_is_never_accepted_as_a_valid_aid(self):
         for code in ('SHORT','Sample012','Sample01.extra'):
             self.assertIsNone(c.AID.search('文章代碼：#'+code+'  '))
         self.assertEqual(c.AID.search('文章代碼：#Sample01  ')[1],'Sample01')
-
-if __name__=='__main__':unittest.main()
 
 
 class EMarkedSession(ScriptedSession):
@@ -654,7 +635,7 @@ class CaptureConsistencyTests(unittest.TestCase):
         self.assertIn('b5',post['ansi_lines']['3'][-1][1])
 
 
-class Release2288Tests(unittest.TestCase):
+class ArchiveAndIdentityTests(unittest.TestCase):
     def test_thread_marker_does_not_change_local_identity(self):
         before='e04 01/14 Sample ◇ title'
         after='e05 01/14 Sample ◆ title'
@@ -681,7 +662,7 @@ class Release2288Tests(unittest.TestCase):
             with archive.archive_lock(folder):pass
 
     def test_relaunch_reuses_existing_app_without_starting_or_stopping_server(self):
-        with patch.object(app,'existing_downloader_url',return_value='http://127.0.0.1:18761'),patch.object(app.webbrowser,'open') as opened,patch.object(app,'create_server') as server:
+        with patch.object(app,'existing_downloader_url',return_value='http://127.0.0.1:18761'),patch.object(app,'existing_runtime_version',return_value=app.APP_VERSION),patch.object(app.webbrowser,'open') as opened,patch.object(app,'create_server') as server:
             app.main()
             opened.assert_called_once_with('http://127.0.0.1:18761')
             server.assert_not_called()
@@ -695,3 +676,194 @@ class Release2288Tests(unittest.TestCase):
             self.assertEqual(db.execute('select count(*) from articles').fetchone()[0],1)
             self.assertEqual(db.execute('select aid from articles').fetchone()[0],key)
             self.assertEqual(db.execute('select count(*) from article_revisions').fetchone()[0],1)
+
+
+class LineFallbackSession(ScriptedSession):
+    def __init__(self):
+        self.opens=0;self.line_position=0;self.fail_line=False;super().__init__()
+    def _command(self,keys,predicate,**kwargs):
+        if keys=='G':
+            self.sent.append(keys);self.terminal.feed(frame(article()[5:],footer(2,2,6,28,100)));return self.terminal.text
+        if keys=='g':
+            self.sent.append(keys);self.line_position=0;self.terminal.feed(frame(article()[:23],footer(1,2,1,23,82)));return self.terminal.text
+        if keys=='\x1b[C':self.opens+=1;self.line_position=0
+        if keys=='\x1b[6~':
+            self.sent.append(keys)
+            self.terminal.feed(frame(article()[22:],footer(2,2,23,28,100),color='1;37'))
+            return self.terminal.text
+        if keys=='\x1b[B':
+            self.sent.append(keys);self.line_position+=1
+            first=self.line_position+1;last=min(28,first+22)
+            self.terminal.feed(frame(article()[first-1:last],footer(2 if last==28 else 1,2,first,last,100 if last==28 else 85),color='1;37' if self.fail_line else '0;37'))
+            if not predicate(self.terminal.text):raise AssertionError('invalid line screen')
+            return self.terminal.text
+        return super()._command(keys,predicate,**kwargs)
+
+
+class LineFallbackAndIntegrityTests(unittest.TestCase):
+    def test_visible_color_conflict_reopens_once_and_strictly_reads_by_line(self):
+        session=LineFallbackSession()
+        with patch('ccns_session.save_reading_capture',return_value=None):
+            post=session.read_colored_post('B.A.95','Sample01')
+        self.assertEqual(session.opens,4)
+        self.assertEqual(session.line_position,5)
+        self.assertEqual(post['full_content'],'\n'.join(article()))
+        self.assertEqual(post['ansi_diagnostics']['scroll_mode'],'line')
+        self.assertEqual(post['ansi_diagnostics']['page_fallback']['reason'],'相同行號的文字或配色不同，保留待查')
+        self.assertTrue(session.confirm_list('B.A.95'))
+
+    def test_failing_line_retry_is_not_repeated_or_accepted(self):
+        session=LineFallbackSession();session.fail_line=True
+        with patch('ccns_session.save_reading_capture',return_value=None):
+            with self.assertRaises(c.CCNSError) as caught:session._read_colored_post('B.A.95','Sample01')
+        self.assertEqual(session.opens,3)
+        self.assertIn('page_failure',caught.exception.capture_diagnostics)
+
+    def test_connection_close_during_line_retry_propagates(self):
+        session=LineFallbackSession();original=session._command
+        def command(keys,predicate,**kwargs):
+            if keys=='\x1b[B':raise c.ConnectionClosed('synthetic disconnect')
+            return original(keys,predicate,**kwargs)
+        session._command=command
+        with patch('ccns_session.save_reading_capture',return_value=None):
+            with self.assertRaises(c.ConnectionClosed):session.read_colored_post('B.A.95','Sample01')
+        self.assertEqual(session.opens,3)
+
+    def test_blank_continuation_requires_unique_range_mapping(self):
+        lines=article()[:3]+['x'*77+'\\','','tail']
+        term=c.Terminal();term.feed(frame(lines,footer(1,1,1,5,100)))
+        term.feed(b'\x1b[4;78H\x1b[1;37m\\')
+        pages=c.NumberedPages();pages.add(term)
+        post=pages.post('Sample01',30,'B.A.95')
+        self.assertEqual(post['full_content'].splitlines()[3],'x'*77)
+        self.assertEqual(post['full_content'].splitlines()[4],'tail')
+        ambiguous=article()[:3]+['x'*77+'\\','','y'*77+'\\','','tail']
+        term=c.Terminal();term.feed(frame(ambiguous,footer(1,1,1,7,100)))
+        term.feed(b'\x1b[4;78H\x1b[1;37m\\\x1b[6;78H\x1b[1;37m\\')
+        with self.assertRaises(c.CCNSError):c.NumberedPages().add(term)
+
+    def test_wrap_marker_inside_same_style_run_keeps_preceding_text(self):
+        term=c.Terminal();lines=article()[:3]+['x'*77+'\\','tail']
+        term.feed(frame(lines,footer(1,1,1,4,100),color='1;37'))
+        pages=c.NumberedPages();pages.add(term)
+        self.assertTrue(pages.post('Sample01',30,'B.A.95')['full_content'].endswith('x'*77+'tail'))
+
+    def test_boundary_fragment_cannot_be_saved_until_complete_prefix_verified(self):
+        term=c.Terminal();pages=c.NumberedPages()
+        term.feed(frame(article()[:22]+['x'*77+'\\'],footer(1,2,1,23,90),color='1;37'))
+        pages.add(term)
+        self.assertIn(23,pages.partial)
+        with self.assertRaises(c.CCNSError):pages.post('Sample01',30,'B.A.95')
+        term.feed(frame(['x'*77+'\\','tail'],footer(2,2,23,23,100),color='1;37'))
+        pages.add(term);post=pages.post('Sample01',30,'B.A.95')
+        self.assertFalse(pages.partial)
+        self.assertTrue(post['full_content'].endswith('x'*77+'tail'))
+
+    def test_stale_local_issue_requires_new_success_and_matching_old_header(self):
+        import issue_records
+        old='CCNS-E-30-0123456789abcdef';new='CCNS-E-30-fedcba9876543210'
+        with tempfile.TemporaryDirectory() as tmp,closing(app.database(Path(tmp))) as db:
+            root=Path(tmp);(root/'readings').mkdir()
+            post=dict(aid=new,full_content='\n'.join(article()[:3]),pass_format_check=True,
+                      identity_kind='ccns_e_without_aid',ansi_coverage=dict(matched=3,total=3),ansi_diagnostics=dict(reached_end=True))
+            app.save_article(db,'B.A.95',post,site='CCNS',source_index=30)
+            issue_records.record(db,'CCNS','B.A.95',30,old,'old failure',now=100);db.commit()
+            capture=root/'readings'/'sample.json'
+            capture.write_text(json.dumps(dict(board='B.A.95',aid=old,mode='ccns_page',frames=[dict(screen='\n'.join(article()[:3]+['']*20)+ '\n'+footer(1,1,1,3,100))])),encoding='utf-8')
+            (root/'sample.log').write_text('\n'.join(json.dumps(r) for r in [dict(event='start',site='CCNS',board='B.A.95'),dict(event='article',index=30,aid=old,capture=dict(capture_file=str(capture.with_suffix('.html')))),dict(event='article',index=30,returned_index=30,aid=new,outcome='saved',time='1970-01-01T00:03:20+00:00')]),encoding='utf-8')
+            self.assertEqual(issue_records.resolve_stale_ccns_local_issues(db,({},{}),root),[])
+            evidence=({('CCNS','B.A.95',30,new):200},{})
+            original=capture.read_text(encoding='utf-8');capture.write_text(original.replace('synthetic','different'),encoding='utf-8')
+            self.assertEqual(issue_records.resolve_stale_ccns_local_issues(db,evidence,root),[])
+            capture.write_text(original,encoding='utf-8')
+            history=(root/'sample.log').read_text(encoding='utf-8')
+            (root/'sample.log').write_text(history.replace('saved','reused_local'),encoding='utf-8')
+            self.assertEqual(issue_records.resolve_stale_ccns_local_issues(db,evidence,root),[])
+            (root/'sample.log').write_text(history,encoding='utf-8')
+            self.assertEqual(len(issue_records.resolve_stale_ccns_local_issues(db,evidence,root)),1)
+            self.assertEqual(db.execute('select count(*) from article_issues').fetchone()[0],0)
+
+
+class HeaderlessSession(ScriptedSession):
+    body=['ASCII ART','body text','end']
+    def show_list(self):
+        self.terminal.feed(frame(['【板主:Sample】 title 看板《B.A.95》','[→]閱讀','編號 日 期 作 者','> 30 03/25 Sample ◇ headerless title'],'文章選讀'))
+    def _command(self,keys,predicate,**kwargs):
+        if keys=='\x1b[C':
+            self.sent.append(keys);self.terminal.feed(frame(self.body,footer(1,1,1,3,100)));return self.terminal.text
+        return super()._command(keys,predicate,**kwargs)
+
+
+class SpecialReaderFormatTests(unittest.TestCase):
+    def test_unknown_page_total_requires_explicit_100_percent(self):
+        text='\n'*23+'瀏覽 第 1 頁 ( 0%) 目前顯示: 第 01~23 行'
+        extent=c.page_extent(text)
+        self.assertIsNone(extent['pages']);self.assertIsNone(extent['reported_pages'])
+        end=c.page_extent('\n'*23+'瀏覽 第 9 頁 (100%) 目前顯示: 第 180~202 行')
+        self.assertEqual((end['page'],end['pages'],end['percent']),(9,9,100))
+        self.assertIsNone(c.page_extent(text.replace('( 0%)','(101%)')))
+
+    def test_headerless_download_preserves_body_and_unknown_year(self):
+        from article_metadata import posting_date
+        session=HeaderlessSession()
+        post=session.read_colored_post('B.A.95','Sample01')
+        self.assertTrue(post['headerless']);self.assertEqual(post['full_content'],'\n'.join(session.body))
+        self.assertEqual(post['date'],'');self.assertEqual(post['author'],'Sample')
+        self.assertEqual(post['title'],'headerless title')
+        self.assertEqual(session.sent.count('\x1b[C'),2)
+        self.assertIn('年份待查',posting_date(post,site='CCNS',board='B.A.95')[0])
+        with tempfile.TemporaryDirectory() as tmp,closing(app.database(Path(tmp))) as db,patch.object(app,'STATE',dict(saved=0,skipped=0)):
+            outcome,verified=app.download_article(session,db,'CCNS','B.A.95','Sample01',source_index=30,checkpoint=True)
+            self.assertEqual((outcome,verified),('saved',True))
+            archive.export_html(db,Path(tmp));self.assertTrue((Path(tmp)/'index.html').exists())
+
+    def test_malformed_header_is_not_misclassified_as_headerless(self):
+        session=HeaderlessSession();session.body=['作者 broken','body','end']
+        with patch('ccns_session.save_reading_capture',return_value=None):
+            with self.assertRaises(c.CCNSError):session.read_colored_post('B.A.95','Sample01')
+
+    def test_headerless_requires_same_list_metadata_before_and_after(self):
+        class Changed(HeaderlessSession):
+            def get_post(self,*args,**kwargs):
+                result=super().get_post(*args,**kwargs)
+                if self.sent.count('\x1b[C'):result['title']='replacement'
+                return result
+        with patch('ccns_session.save_reading_capture',return_value=None):
+            with self.assertRaises(c.CCNSError):Changed().read_colored_post('B.A.95','Sample01')
+
+    def test_stabilized_page_reread_is_checked_twice(self):
+        class Stable(LineFallbackSession):
+            def __init__(self):self.warmed=False;super().__init__()
+            def _command(self,keys,predicate,**kwargs):
+                if keys=='\x1b[C':self.warmed=False
+                if keys=='G':self.warmed=True
+                if keys=='\x1b[6~' and self.warmed:
+                    self.sent.append(keys);self.terminal.feed(frame(article()[22:],footer(2,2,23,28,100)));return self.terminal.text
+                return super()._command(keys,predicate,**kwargs)
+        session=Stable()
+        with patch('ccns_session.save_reading_capture',return_value=None):post=session.read_colored_post('B.A.95','Sample01')
+        self.assertEqual(session.opens,3)
+        self.assertEqual(post['ansi_diagnostics']['reader'],'ccns_numbered_pages')
+        self.assertIn('identity_verification',post['ansi_diagnostics'])
+        self.assertEqual(post['full_content'],'\n'.join(article()))
+
+    def test_unrecognized_open_captures_only_post_selection_screen(self):
+        class Unknown(ScriptedSession):
+            def _command(self,keys,predicate,**kwargs):
+                if keys=='\x1b[C':
+                    self.terminal.feed(frame(['作者 Sample','unrecognized reader footer']))
+                    raise c.CCNSError('等待 CCNS 畫面逾時，已停止送鍵')
+                return super()._command(keys,predicate,**kwargs)
+        with patch('ccns_session.save_reading_capture',return_value=None) as capture:
+            with self.assertRaises(c.CCNSError):Unknown().read_colored_post('B.A.95','Sample01')
+            self.assertEqual(capture.call_count,1)
+            self.assertEqual(capture.call_args.args[3][0]['key'],'open_unrecognized')
+        class LoginScreen(Unknown):
+            def _command(self,keys,predicate,**kwargs):
+                if keys=='\x1b[C':
+                    self.terminal.feed(frame(['請輸入代號：','請輸入密碼：']))
+                    raise c.CCNSError('synthetic lost session')
+                return super()._command(keys,predicate,**kwargs)
+        with patch('ccns_session.save_reading_capture',return_value=None) as capture:
+            with self.assertRaises(c.CCNSError):LoginScreen().read_colored_post('B.A.95','Sample01')
+            capture.assert_not_called()

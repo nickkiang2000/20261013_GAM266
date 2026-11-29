@@ -12,7 +12,25 @@ PREFERENCE_FIELDS = ('site', 'user', 'board', 'start', 'count', 'folder', 'theme
 LOCAL_DIRECTORY = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / 'BBS Downloader'
 SETTINGS = LOCAL_DIRECTORY / 'form.json'
 RATE_LIMIT_FILE = LOCAL_DIRECTORY / 'rate_limits.json'
-LOG_DIRECTORY = Path(__file__).resolve().parent / 'log'
+PROJECT_DIRECTORY = Path(__file__).resolve().parent
+
+def private_directory(root=None):
+    return (Path(root) if root is not None else PROJECT_DIRECTORY) / 'private'
+
+LOG_DIRECTORY = private_directory() / 'log'
+TEST_DOWNLOAD_DIRECTORY = private_directory() / 'test-downloads'
+LOCK_DIRECTORY = LOG_DIRECTORY / 'archive-locks'
+
+
+def resolve_reading_capture(filename, directory=None):
+    # Historical logs remain unchanged after migration. Redirect only the old
+    # project readings directory, never arbitrary outside paths.
+    readings=(Path(directory) / 'readings' if directory is not None else LOG_DIRECTORY / 'readings').resolve()
+    candidate=Path(filename).with_suffix('.json').resolve()
+    if candidate.parent==readings:return candidate
+    legacy=(PROJECT_DIRECTORY / 'log' / 'readings').resolve()
+    if candidate.parent==legacy:return readings / candidate.name
+    return None
 
 
 def load_preferences():

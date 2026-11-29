@@ -7,11 +7,17 @@ from ansi_capture import NumberedArticle
 from board_session import ArticleTargetUnit
 from terminal_links import TerminalLinks
 from link_positions import frame_links, resolve_links
-from test_scroll_capture import line
+from tests.helpers import line
+
 
 LABEL = 'https://example.com/identical-prefix'
+
+
 URLS = [LABEL + '/first/', LABEL + '/second/']
+
+
 HINT = '▲此頁內容會依閱讀者不同,原文未必有您的資料 (h)說明'
+
 
 class Links(HTMLParser):
     def __init__(self):
@@ -24,7 +30,8 @@ class Links(HTMLParser):
         if tag=='a' and self.active is not None:
             self.links.append(self.active); self.active=None
 
-class FinalCaseTests(unittest.TestCase):
+
+class LinkAndFooterTests(unittest.TestCase):
     def test_screenshot_footers_recognize_article_before_personalized_capture(self):
         for page,percent in [('37/39',97),('74/80',80)]:
             screen=f'ordinary body\n瀏覽 第 {page} 頁 ({percent}%) '+HINT
@@ -125,11 +132,12 @@ class FinalCaseTests(unittest.TestCase):
         post['link_occurrences']=links[:1]
         self.assertEqual([issue['code'] for issue in app.manual_capture_issues(post)],['unmapped_url_targets'])
 
-class IntegrationTests(unittest.TestCase):
+
+class LinkCaptureIntegrationTests(unittest.TestCase):
     def test_capture_stream_positions_reach_saved_post_and_html(self):
         from types import SimpleNamespace
         from ansi_capture import read_colored_post
-        decoder=FinalCaseTests()
+        decoder=LinkAndFooterTests()
         _,rows,_,_=decoder.frame(5)
         wire=b'\x1b[H\x1b[2Jfirst context\n'
         for i,url in enumerate(URLS):
@@ -167,5 +175,3 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(parsed.links,[[target,target]])
             self.assertNotIn('</a>\n'+tail,page)
             self.assertIn('ordinary text',page)
-
-if __name__=='__main__': unittest.main()

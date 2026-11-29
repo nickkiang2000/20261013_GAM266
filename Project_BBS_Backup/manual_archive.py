@@ -16,8 +16,9 @@ def parse_ansi_article(data):
         text = data.decode('utf-8-sig')
         encoding = 'UTF-8'
     except UnicodeDecodeError:
-        text = data.decode('cp950', errors='replace')
-        encoding = 'CP950'
+        from PyPtt import screens as _codecs
+        text = data.decode('big5uao', errors='strict')
+        encoding = 'Big5-UAO'
     plain = SGR.sub('', text)
     if any(ord(char) < 32 and char not in '\r\n\t' for char in plain):
         raise ValueError('此 ANSI 檔含有 SGR 配色以外的終端控制碼')
@@ -29,7 +30,7 @@ def parse_ansi_article(data):
     if not author or not title:
         raise ValueError('無法從 ANSI 檔開頭確認作者和標題')
     author_text = author[1].strip()
-    board = re.search(r'\s+看板\s*[:：]?\s*([A-Za-z0-9_-]+)\s*$', author_text)
+    board = re.search(r'\s+(?:看板|站內)\s*[:：]?\s*([A-Za-z0-9_.-]+)\s*$', author_text)
 
     palette = ColorScreen(24)
     lines = []
@@ -51,6 +52,10 @@ def parse_ansi_article(data):
             'title': title[1].strip(), 'full_content': '\n'.join(lines),
             'ansi_lines': colors, 'pass_format_check': True, 'terminal_verified': True,
             'manual_ansi': {'encoding': encoding, 'decode_replacements': text.count('\ufffd')}}
+    if len(header)>2:
+        from article_metadata import parse_date
+        date=re.fullmatch(r'\s*時間\s*[:：]?\s*(.*?)\s*',header[2])
+        if date and parse_date(date[1]):post['date']=date[1]
     return board[1] if board else None, post
 
 
@@ -75,15 +80,18 @@ def check_ansi_target(db, site, board, index, aid, original):
 
 def prepare_ansi_article(data, board, *, site, index, aid, filename=''):
     file_board, post = parse_ansi_article(data)
-    if file_board and file_board.casefold() != board.casefold():
-        raise ValueError('ANSI 檔的看板與指定看板不同')
-    match = re.fullmatch(r'(PTT2?)_([A-Za-z0-9_-]+)_(\d+)_([A-Za-z0-9_-]{8})\.ans', filename, re.I)
+    match = re.fullmatch(r'(CCNS|PTT2?)_([A-Za-z0-9_.-]+)_(\d+)_([A-Za-z0-9_-]{8})\.ans', filename, re.I)
     if match and (match[1].upper(), match[2].casefold(), int(match[3]), match[4]) != (
             site, board.casefold(), index, aid):
         raise ValueError('ANSI 檔名的站台、看板、篇號或 AID 與所選紀錄不同')
     if not file_board and not match:
         raise ValueError(f'ANSI 標頭缺少看板。請核對來源，將檔名命名為 {site}_{board}_{index}_{aid}.ans 後再預覽')
-    post['manual_ansi']['identity_from_filename'] = not file_board
+    different_board = bool(file_board and file_board.casefold() != board.casefold())
+    if different_board and not (site == 'CCNS' and match):
+        raise ValueError('ANSI 檔的來源看板與指定看板不同；CCNS 轉錄文章請使用包含目標站台、看板、篇號及 AID 的完整檔名後再預覽')
+    post['original_header_board'] = file_board
+    post['manual_ansi'].update(source_board=file_board, target_board=board, forwarded=different_board)
+    post['manual_ansi']['identity_from_filename'] = not file_board or different_board
     post['manual_ansi']['original'] = f'manual-ansi/{sha256(data).hexdigest()}.ans'
     return post
 
@@ -106,11 +114,14 @@ def store_ansi_article(db, data, post, folder, site, board, index, aid, *, save_
                 temp.unlink(missing_ok=True)
         if not same_source:
             previous = db.execute('SELECT data FROM articles WHERE site=? AND board=? AND aid=?',(site,board,aid)).fetchone()
-            if previous:
-                from app import preserve_article_version
-                preserve_article_version(db,site,board,aid,json.loads(previous[0]),'previous')
-            save_article(db, board, post, site=site, source_index=index, commit=False)
-            db.execute('DELETE FROM color_line_checks WHERE site=? AND board=? AND aid=?',(site,board,aid))
+            from app import preserve_article_version
+            from archive_maintenance import reading_rank
+            if previous and reading_rank(json.loads(previous[0]))==2:
+                preserve_article_version(db,site,board,aid,post,'manual')
+            else:
+                if previous:preserve_article_version(db,site,board,aid,json.loads(previous[0]),'previous')
+                save_article(db, board, post, site=site, source_index=index, commit=False)
+                db.execute('DELETE FROM color_line_checks WHERE site=? AND board=? AND aid=?',(site,board,aid))
     return original
 
 
@@ -125,6 +136,8 @@ def import_ansi_article(source, folder, site, board, index, aid):
         original = store_ansi_article(db, data, post, folder, site, board, index, aid,
                                       save_article=app.save_article)
         app.publish_archive(db, folder)
+        from archive_maintenance import close_manually_fulfilled_batches
+        close_manually_fulfilled_batches(db,folder)
     return original
 
 

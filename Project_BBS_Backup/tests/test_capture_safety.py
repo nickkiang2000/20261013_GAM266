@@ -1,3 +1,4 @@
+from tests.helpers import FIXTURES
 import json
 import tempfile
 import unittest
@@ -5,15 +6,14 @@ from pathlib import Path
 from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-
 import app
 import archive
 from ansi_capture import CapturedLine, NumberedArticle
 from scroll_capture import ScrollCapture
-from test_scroll_capture import line, observe
+from tests.helpers import line, observe
 
 
-class ReleaseTests(unittest.TestCase):
+class CaptureSafetyTests(unittest.TestCase):
     def test_numbered_reader_continues_past_512(self):
         from board_session import BoardSession
         numbering=NumberedArticle(allow_wrapping=True,short_wrap_retry=True)
@@ -202,12 +202,9 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn('different',html)
 
     def test_share_fixture_has_only_synthetic_metadata(self):
-        rows=json.loads((Path(__file__).parent/'tests/fixtures/scroll_v223.json').read_text(encoding='utf-8'))
+        rows=json.loads((FIXTURES/'scroll_v223.json').read_text(encoding='utf-8'))
         self.assertTrue(all(r.get('synthetic') for r in rows))
         for r in rows:
             self.assertTrue(r['source'].startswith('synthetic-'))
             self.assertNotIn('http://',json.dumps(r))
             self.assertNotIn('https://',json.dumps(r))
-
-
-if __name__=='__main__':unittest.main()

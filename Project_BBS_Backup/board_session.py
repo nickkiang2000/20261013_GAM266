@@ -11,6 +11,7 @@ from PyPtt import _api_get_newest_index, _api_get_post, _api_util
 from PyPtt import command, connect_core, data_type, exceptions, lib_util, screens
 from PyPtt._api_get_post import AutoJsonEncoder, PostField
 import line_reader
+from article_frame import ArticleFrame
 from websockets.exceptions import ConnectionClosed as SocketClosed
 
 
@@ -68,6 +69,41 @@ class ArticleTargetUnit(connect_core.TargetUnit):
         if accepted:
             self._current_match += 1
         return accepted
+
+
+def query_info_aid(screen, board, host='ptt2.cc', cursor='>'):
+    """Identify the complete modern rating-info dialog, bound to its board.
+
+    The new server omits the legacy any-key sentence. Require the actual
+    dialog box, AID, board/domain, selected row and complete command footer.
+    """
+    if not board:return None
+    rows=screen.splitlines()
+    if not rows or not re.search(r'看板\s*[《〈\[【]\s*'+re.escape(board)+r'\s*[》〉\]】]',rows[0],re.I):return None
+    cursor_rows=[row for row in rows if row.lstrip().startswith(cursor)]
+    if len(cursor_rows)!=1 or not re.match(r'^\s*'+re.escape(cursor)+r'\s*(?:[0-9]+|[★☆*])\s+',cursor_rows[0]):return None
+    found=[]
+    for i,row in enumerate(rows):
+        match=re.match(r'^\s*│\s*文章代碼\(AID\):\s*#([0-9A-Za-z_-]{8})\s+\(([^)]+)\)\s+\[([^]]+)\]',row)
+        if match:found.append((i,match))
+    if len(found)!=1:return None
+    index,match=found[0]
+    if match[2].casefold()!=board.casefold() or match[3].casefold()!=host.casefold():return None
+    if index<1 or not re.match(r'^\s*┌─+┐',rows[index-1]):return None
+    if not any(re.match(r'^\s*└─+┘',row) for row in rows[index+1:index+5]):return None
+    footer=next((row.strip() for row in reversed(rows) if row.strip()),'')
+    if not (re.match(r'^(?:文章)?資訊\s+',footer) and re.search(r'Q\)\s*(?:價格|日期)列表',footer)
+            and re.search(r'\(?C\)\s*(?:推噓|留言數)列表',footer)):return None
+    return match[1]
+
+
+class QueryPostTarget(connect_core.TargetUnit):
+    def __init__(self,target,*,board,host,ready=None):
+        super().__init__(target,break_detect=True)
+        self.board=board;self.host=host;self.ready=ready
+    def is_match(self,screen,cursor):
+        if self.ready and not self.ready():return False
+        return super().is_match(screen,cursor) or bool(query_info_aid(screen,self.board,self.host,cursor))
 
 
 class BoardNavigationError(RuntimeError):
@@ -144,6 +180,8 @@ class BoardSession:
         self.board = None
         self.view = None
         self.selected = None
+        self.query_exit_key = command.enter
+        self._open_from_list = False
         self.index_mode = False
         self.operations = Counter()
         self.notice = None
@@ -160,10 +198,31 @@ class BoardSession:
         self.decode = self.connect_core._decode_screen
         self.connect_core.send = self._send
         self.connect_core._decode_screen = self._decode
+        self._screen_frames={}
+        self._screen_raw={}
+        self.stream=getattr(self.connect_core,'_stream_screen',None)
+        if callable(self.stream):self.connect_core._stream_screen=self._observe_stream
 
     @property
     def cursor(self):
         return self.api.cursor
+
+    def _observe_stream(self, encoding, chunk):
+        self._screen_frames.setdefault(encoding,ArticleFrame()).feed(chunk)
+        raw=self._screen_raw.setdefault(encoding,bytearray())
+        if len(raw)+len(chunk)<=512_000:raw.extend(chunk)
+        return self.stream(encoding,chunk)
+
+    def _list_screen_ready(self, board, screen):
+        if not board or not self._matches_board_list(board,screen):return False
+        frame=self._screen_frames.get(getattr(self.connect_core,'current_encoding',None))
+        if frame and not frame.ready():return False
+        if frame and frame.starts:return True
+        # Legacy servers have no synchronized frame markers: retain a footer
+        # boundary check, while modern servers are gated by the actual frame.
+        footer=next((row.strip() for row in reversed(screen.splitlines()) if row.strip()),'')
+        return (_api_util.is_article_list(self.api,screen) or
+                bool(re.match(r'^(?:文章選讀|文章列表|列表|選讀)',footer)))
 
     def _decode(self, screen, *args, **kwargs):
         self._check_notice(screen)
@@ -178,6 +237,8 @@ class BoardSession:
             raise notice
 
     def _send(self, message, targets, *args, **kwargs):
+        if message is not None:
+            self._screen_frames.clear();self._screen_raw.clear()
         if self.notice:
             raise self.notice
         if self.pacing and message is None:
@@ -204,34 +265,60 @@ class BoardSession:
                 self.operations['article_opens'] += 1
             elif article_step:
                 self.operations['article_steps'] += 1
+        if message == command.enter * 2 and getattr(self,'_open_from_list',False):
+            # The modern menu was already closed and the list verified. Open
+            # once; preserve the logical open command seen by color capture.
+            self._open_from_list=False
+            message=command.enter
         return self.send(message, targets, *args, **kwargs)
 
     def _screen(self):
         queue = self.connect_core.get_screen_queue()
         return queue[-1] if queue else ''
 
-    def _list_targets(self):
-        return [connect_core.TargetUnit(screens.Target.InBoard, break_detect=True)]
+    def _list_targets(self, board=None):
+        session=self;expected=board or self.board
+        class VerifiedListTarget(connect_core.TargetUnit):
+            def __init__(self):super().__init__(screens.Target.InBoard,break_detect=True)
+            def is_match(self,screen,cursor):
+                return session._list_screen_ready(expected,screen) if expected else super().is_match(screen,cursor)
+        return [VerifiedListTarget()]
 
     def _checked_send(self, keys, targets, **kwargs):
         result = self.connect_core.send(keys, targets, **kwargs)
         if result < 0:
             if self.connect_core.last_timeout_was_silent:
                 raise exceptions.ConnectionClosed()
-            raise BoardNavigationError()
+            error=BoardNavigationError('等待畫面未通過辨識')
+            if self.board and any(t.get_detect_target()==screens.Target.InBoard for t in targets):
+                screen=self._screen()
+                label=r'看板\s*[《〈\[【]\s*'+re.escape(self.board)+r'\s*[》〉\]】]'
+                if re.search(label,screen.split('\n',1)[0],re.I):
+                    from local_state import LOG_DIRECTORY
+                    from pathlib import Path
+                    import base64
+                    folder=Path(LOG_DIRECTORY)/'navigation-diagnostics';folder.mkdir(parents=True,exist_ok=True)
+                    path=folder/(str(time.time_ns())+'.json')
+                    path.write_text(json.dumps(dict(board=self.board,key=keys,screen=screen,
+                        encoding=getattr(self.connect_core,'current_encoding',None),
+                        frames={key:value.diagnostics() for key,value in self._screen_frames.items()},
+                        raw={key:base64.b64encode(value).decode() for key,value in self._screen_raw.items()}),ensure_ascii=False),encoding='utf-8')
+                    error.capture_diagnostics=dict(reader='board_navigation',path=str(path))
+            raise error
         return result
 
     def _require_list(self, board=None):
         screen = self._screen()
+        if re.search(r'^\s*│\s*文章代碼\(AID\)',screen,re.M):raise BoardNavigationError('文章資訊尚未關閉，不能當作列表')
         board = board or self.board
-        if not (_api_util.is_article_list(self.api, screen) or (board and self._matches_board_list(board, screen))):
+        if not (self._list_screen_ready(board,screen) if board else _api_util.is_article_list(self.api,screen)):
             raise BoardNavigationError()
         self.view = 'list'
         self.selected = None
 
     def confirm_list(self, board):
         screen = self._screen()
-        if not board or self.board != board or not self._matches_board_list(board, screen):
+        if not board or self.board != board or not self._list_screen_ready(board, screen):
             return False
         self.view = 'list'
         self.selected = None
@@ -243,12 +330,13 @@ class BoardSession:
         if self.check_stop:
             self.check_stop()
         try:
-            self.connect_core.send(None, self._list_targets(), screen_timeout=1)
-        except exceptions.ConnectionClosed:
+            self._checked_send(None, self._list_targets(), screen_timeout=1)
+        except (exceptions.ConnectionClosed,BoardNavigationError):
             return False
         return self.confirm_list(board)
 
     def _matches_board_list(self, board, screen):
+        if re.search(r'^\s*│\s*文章代碼\(AID\)',screen,re.M):return False
         rows = screen.splitlines()
         if not rows:
             return False
@@ -260,7 +348,7 @@ class BoardSession:
             return True
         return (len(rows) >= 3 and bool(re.match(r'^\s*【\s*板主', heading))
                 and '[i]' in rows[1] and '閱讀' in rows[1]
-                and bool(re.search(r'編號\s*日\s*期\s*作\s*者\s*文\s*章\s*標\s*題', rows[2])))
+                and bool(re.search(r'編號\s*(?:日\s*期|價\s*格)\s*作\s*者\s*文\s*章\s*標\s*題', rows[2])))
 
     def _enter(self, board):
         if self.board is not None:
@@ -270,15 +358,15 @@ class BoardSession:
         self.pacing = True
         _api_util.goto_board(self.api, board)
         screen = self._screen()
-        if not (_api_util.is_article_list(self.api, screen) or self._matches_board_list(board, screen)):
+        if not self._list_screen_ready(board,screen):
             # The SDK may recognize the board header before the list redraw finishes.
-            self._checked_send(None, self._list_targets())
+            self._checked_send(None, self._list_targets(board))
         self._require_list(board)
         self.board = board
 
     def _return_to_list(self):
         if self.view == 'query':
-            self._checked_send(command.enter, self._list_targets())
+            self._checked_send(getattr(self,'query_exit_key',command.enter), self._list_targets(),refresh=False)
         elif self.view == 'article':
             self._checked_send(command.left, self._list_targets())
         self._require_list()
@@ -553,6 +641,7 @@ class BoardSession:
             self.refresh_each_line = False
 
     def _read_numbered_pass(self, get_numbering):
+        self._prepare_query_article()
         result = self._send_article_key(command.enter * 2)
         if result == 4:
             # Match the page reader: use the numbered source view.
@@ -604,6 +693,7 @@ class BoardSession:
 
     def _read_article_pages(self, get_numbering):
         """Read one screen per Page Down and stop on the captured end screen."""
+        self._prepare_query_article()
         key = command.enter * 2
         last = 0
         previous_start = 0
@@ -780,6 +870,9 @@ class BoardSession:
         self._require_list()
         return _api_get_newest_index._get_newest_index(self.api)
 
+    def capture_board_entrance(self, board):
+        return capture_ptt_entrance(self, board)
+
     def capture_board_metadata(self, board):
         """Walk sticky rows by cursor, query AIDs, and restore a verified list."""
         from board_metadata import heading, sticky_line
@@ -827,12 +920,45 @@ class BoardSession:
         return {'board': board, 'title': title, 'pins': list(reversed(pins)), 'complete': True}
 
     def _query(self, keys):
+        self._open_from_list=False
         self.operations['post_queries'] += 1
         target = screens.Target.PTT1_QueryPost if self.api.config.host == data_type.HOST.PTT1 else screens.Target.PTT2_QueryPost
-        self._checked_send(keys + command.query_post, [connect_core.TargetUnit(target, break_detect=True)])
-        self.view = 'query'
-        self.selected = _api_util.parse_query_post(self.api, self._screen())
-        return self.selected
+        core=self.connect_core
+        stream=getattr(core,'_stream_screen',None);raw={};frames={}
+        host='ptt.cc' if self.api.config.host==data_type.HOST.PTT1 else 'ptt2.cc'
+        def capture(encoding,chunk):
+            data=raw.setdefault(encoding,bytearray())
+            if len(data)+len(chunk)>512_000:raise BoardNavigationError('文章查詢畫面超過診斷上限')
+            data.extend(chunk)
+            frames.setdefault(encoding,ArticleFrame()).feed(chunk)
+            return stream(encoding,chunk)
+        if callable(stream):core._stream_screen=capture
+        def ready():
+            frame=frames.get(getattr(core,'current_encoding',None))
+            return frame.ready() if frame else True
+        try:
+            # q opens an any-key dialog. An appended Ctrl-L can dismiss it.
+            self._checked_send(keys + command.query_post, [QueryPostTarget(target,board=self.board,host=host,ready=ready)],refresh=False)
+            self.view = 'query'
+            modern_aid=query_info_aid(self._screen(),self.board,host,self.cursor)
+            self.selected = _api_util.parse_query_post(self.api, self._screen())
+            if modern_aid and self.selected.aid!=modern_aid:raise BoardNavigationError('文章資訊 AID 解析核對不符')
+            # Official postinfo command table: LEFT closes the new info menu.
+            self.query_exit_key=command.left if modern_aid else command.enter
+            return self.selected
+        except BoardNavigationError as exc:
+            if raw and self.board:
+                from local_state import LOG_DIRECTORY
+                from pathlib import Path
+                import base64
+                folder=Path(LOG_DIRECTORY)/'query-diagnostics';folder.mkdir(parents=True,exist_ok=True)
+                path=folder/(str(time.time_ns())+'.json')
+                path.write_text(json.dumps(dict(board=self.board,screen=self._screen(),height=core.config.screen_height,
+                    encoding=core.current_encoding,raw={key:base64.b64encode(value).decode() for key,value in raw.items()}),ensure_ascii=False),encoding='utf-8')
+                exc.capture_diagnostics=dict(reader='post_query',path=str(path))
+            raise
+        finally:
+            if callable(stream):core._stream_screen=stream
 
     def get_post(self, board, *, index=None, aid=None, query=False, get_numbering=None, fallback_attempts=None):
         self._enter(board)
@@ -878,7 +1004,15 @@ class BoardSession:
                     post = _api_get_post._parse_post_content(self.api, post, board, body)
         return json.loads(json.dumps(post, cls=AutoJsonEncoder))
 
+    def _prepare_query_article(self):
+        if getattr(self,'view',None)=='query' and getattr(self,'query_exit_key',command.enter)==command.left:
+            selected=self.selected
+            self._return_to_list()
+            self.selected=selected
+            self._open_from_list=True
+
     def _read_selected_body(self, selected, get_numbering, fallback_attempts):
+        self._prepare_query_article()
         if self.capture_mode == 'page':
             body = self._read_article_pages(get_numbering)
             self.api.Unconfirmed = False
@@ -926,3 +1060,98 @@ class BoardSession:
             raise BoardNavigationError()
         self.view = 'article'
         return body, has_control_code
+
+
+def capture_ptt_entrance(session, board):
+    """Capture board-owned static memo screens, then verify return to that board.
+
+    Hook only the memo request, never login. No article keys are sent from an
+    unknown screen, and no version is published before returning to the list.
+    """
+    import re
+    from PyPtt import connect_core, screens, command
+    from ansi_capture import ColorScreen
+    from article_frame import ArticleFrame
+    session._enter(board)
+    session._require_list(board)
+    core=session.connect_core
+    height=core.config.screen_height
+    stream=core._stream_screen
+    buffers={};frames={};pages=[]
+
+    def capture(encoding,chunk):
+        buf=buffers.setdefault(encoding,bytearray())
+        if len(buf)+len(chunk)>512_000:raise BoardNavigationError('進版畫面超過擷取上限')
+        buf.extend(chunk)
+        frames.setdefault(encoding,ArticleFrame()).feed(chunk)
+        return stream(encoding,chunk)
+
+    def memo(screen):
+        footer=next((line.strip() for line in reversed(screen.splitlines()) if line.strip()),'')
+        return bool(re.search(r'請?按?任意鍵.*(?:繼續|返回|離開)',footer))
+
+    class MemoTarget(connect_core.TargetUnit):
+        def __init__(self):super().__init__(screens.Target.AnyKey,break_detect=True)
+        def is_match(self,screen,cursor):
+            frame=frames.get(core.current_encoding)
+            return bool(frame and frame.ready() and memo(screen))
+
+    def targets():return [MemoTarget()]+session._list_targets()
+    core._stream_screen=capture
+    try:
+        # Replay a verified list redraw too, retaining inherited SGR state.
+        session._checked_send(command.refresh,session._list_targets())
+        session._require_list(board)
+        session._checked_send('b',targets(),refresh=False)
+        for step in range(16):
+            if session.check_stop:session.check_stop()
+            screen=session._screen()
+            if session.confirm_list(board):
+                session.entrance_status='saved' if pages else 'not_present'
+                return pages
+            if not memo(screen):raise BoardNavigationError('無法確認進版畫面；未送出下一個按鍵')
+            session.view='entrance'
+            if re.search(r'^(?:本板|本看板|此看板).*(?:尚未|沒有|未設).*(?:進板|進版)',screen.strip()):
+                session._checked_send(command.space,session._list_targets(),refresh=False)
+                if not session.confirm_list(board):raise BoardNavigationError('進版返回看板核對失敗')
+                session.entrance_status='not_configured';return []
+            data=bytes(buffers.get(core.current_encoding,b''))
+            if b'\x1b[2J' not in data:raise BoardNavigationError('進版未取得完整清屏畫面')
+            rows=ColorScreen(height).replay(data,core.current_encoding)
+            plain='\n'.join(str(row) for row in rows)
+            def normalize(value):
+                lines=[row.rstrip() for row in value.split('\n')]
+                while lines and not lines[-1]:lines.pop()
+                return lines
+            if '\ufffd' in plain or normalize(plain)!=normalize(screen):
+                raise BoardNavigationError('進版配色畫面與終端文字核對不符')
+            if len(rows)!=height:raise BoardNavigationError('進版畫面高度核對失敗')
+            # Remove only unused rows below the footer. Interior blank space,
+            # painted backgrounds and all source positions remain intact.
+            last=max((i for i,row in enumerate(rows) if str(row).strip() or
+                      any(any(str(c).startswith('b') for c in style) for _,style in row.runs())),default=-1)+1
+            rows=rows[:last]
+            runs=[row.runs() for row in rows]
+            page=dict(rows=runs,screen='\n'.join(map(str,rows)),capture_height=height)
+            if pages and page==pages[-1]:raise BoardNavigationError('進版重複畫面，未確認返回列表')
+            pages.append(page)
+            session._checked_send(command.space,targets(),refresh=False)
+        raise BoardNavigationError('進版超過靜態畫面頁數上限')
+    except Exception as exc:
+        # This hook starts only after a verified board entry; never captures login.
+        from local_state import LOG_DIRECTORY
+        from pathlib import Path
+        import base64,time
+        folder=Path(LOG_DIRECTORY)/'entrance-diagnostics';folder.mkdir(parents=True,exist_ok=True)
+        path=folder/(str(time.time_ns())+'.json')
+        diagnostic=dict(board=board,height=height,view=session.view,encoding=core.current_encoding,
+                        screen=session._screen(),reason=str(exc),raw={key:base64.b64encode(value).decode() for key,value in buffers.items()})
+        path.write_text(json.dumps(diagnostic,ensure_ascii=False),encoding='utf-8')
+        exc.entrance_diagnostics=str(path)
+        raise
+    finally:
+        core._stream_screen=stream
+        # A known memo can be dismissed safely. Unknown screens are left alone.
+        if not session.confirm_list(board) and memo(session._screen()):
+            session._checked_send(command.space,session._list_targets(),refresh=False)
+

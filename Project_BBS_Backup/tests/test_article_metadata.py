@@ -9,7 +9,10 @@ import archive
 import board_metadata
 from article_metadata import posting_date, author_id, parse_date
 
+
 URL = 'https://www.ptt.cc/bbs/SampleBoard/M.1106348748.A.html'
+
+
 AID = get_aid_from_url(URL)[1]
 
 
@@ -55,7 +58,7 @@ class MetadataTests(unittest.TestCase):
             self.assertIn('entry-date',index)
             self.assertIn('entry-author',index)
             self.assertIn('entry-title',index)
-            self.assertIn('PRIVATE_NICKNAME',index)
+            self.assertNotIn('PRIVATE_NICKNAME',index)
             self.assertIn('&lt;Title&gt;',index)
             self.assertEqual(db.execute('select body,data,fetched from articles').fetchone(),before)
             # Both the list and search preserve the original author including nickname.
@@ -65,7 +68,4 @@ class MetadataTests(unittest.TestCase):
         html=Path('web.html').read_text(encoding='utf-8')
         section=html.split('<div class="form-row backup-fields">',1)[1].split('<div class="download-actions',1)[0]
         self.assertLess(section.index('name="folder"'),section.index('name="backup_mode"'))
-        self.assertLess(section.index('name="backup_mode"'),section.index('name="refresh_board_info"'))
-
-
-if __name__ == '__main__': unittest.main()
+        self.assertLess(section.index('name="backup_mode"'),section.index('name="sync_board_info"'))

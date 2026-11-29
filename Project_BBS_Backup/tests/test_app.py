@@ -8,6 +8,7 @@ from pathlib import Path
 from contextlib import closing
 import app
 
+
 class StorageTests(unittest.TestCase):
     def setUp(self):
         temporary = self.enterContext(tempfile.TemporaryDirectory())
@@ -47,7 +48,7 @@ class StorageTests(unittest.TestCase):
             request.do_POST()
             self.assertEqual(replies[0][0], 200)
             folder = Path(replies[0][1]['folder'])
-            self.assertEqual(folder.parent, Path(d) / 'test-downloads/PTT_Test/fixture1/page-24')
+            self.assertEqual(folder.parent, Path(d) / 'private/test-downloads/PTT_Test/fixture1/page-24')
             self.assertEqual(len(list((folder / 'articles').glob('*.html'))), 1)
             self.assertEqual(factory.call_args.kwargs['screen_height'], 24)
             self.assertEqual(database_file.read_bytes(), before)
@@ -59,7 +60,7 @@ class StorageTests(unittest.TestCase):
         from PyPtt import command
         from board_session import BoardSession
 
-        listing = '【看板】 [i]看板設定\n> 462 test\n文章列表 (b)進板'
+        listing = '【板主:tester】 看板《Test》 [i]看板設定\n> 462 test\n文章列表 (b)進板'
         for mode in ('line', 'page'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d, \
                     closing(app.database(Path(d))) as db, patch.object(app, 'STATE', {}):
@@ -200,7 +201,7 @@ class StorageTests(unittest.TestCase):
             self.assertIn('人工備份', (folder / 'index.html').read_text(encoding='utf-8'))
             self.assertEqual((folder / preview['original']).read_bytes(), base64.b64decode(data))
             self.assertFalse((Path(other_site['folder']) / 'index.html').exists())
-            self.assertIn('人工備份，自動讀取待查', (folder / 'ReadMe.html').read_text(encoding='utf-8'))
+            self.assertIn('人工正文可讀；自動讀取歷史待查', (folder / 'ReadMe.html').read_text(encoding='utf-8'))
             self.assertEqual(app.repair_targets(root, 'article1'), [other_board, other_site])
 
     def test_fill_reuses_exact_aid_and_fetches_missing_article(self):
@@ -1485,6 +1486,7 @@ class StorageTests(unittest.TestCase):
                 sleep.assert_called_once()
                 self.assertAlmostEqual(sleep.call_args.args[0], wait)
 
+
 class BoardSessionTests(unittest.TestCase):
     def test_page_capture_checks_continuity_and_stops_at_captured_end(self):
         from types import SimpleNamespace
@@ -1632,7 +1634,7 @@ class BoardSessionTests(unittest.TestCase):
         from unittest.mock import Mock
         from board_session import BoardSession
 
-        listing = '【看板】 [i]看板設定\n> 9 test\n文章列表 (b)進板'
+        listing = '【板主:tester】 看板《Test》 [i]看板設定\n> 9 test\n文章列表 (b)進板'
         output = [listing]
         redraw = ('\x1b[?2026h\x1b[H\x1b[2J' + listing + '\x1b[?2026l').encode()
         chunks = iter([redraw[:12], redraw[12:]])
@@ -1761,7 +1763,7 @@ class BoardSessionTests(unittest.TestCase):
         loop = asyncio.new_event_loop()
         self.addCleanup(loop.close)
         events = []
-        listing = '【看板】 [i]看板設定\n> 9 test\n文章列表 (b)進板'
+        listing = '【板主:tester】 看板《Test》 [i]看板設定\n> 9 test\n文章列表 (b)進板'
 
         async def recv():
             events.append('receive')
@@ -1844,7 +1846,7 @@ class BoardSessionTests(unittest.TestCase):
 
         def send(message, targets):
             keys.append(message)
-            frames[-1] = '【看板】 [i]看板設定\n> 9 test\n文章列表 (b)進板'
+            frames[-1] = '【板主:tester】 看板《Test》 [i]看板設定\n> 9 test\n文章列表 (b)進板'
             return 0
 
         core = SimpleNamespace(_decode_screen=Mock(), send=send, get_screen_queue=lambda: frames)
@@ -1884,7 +1886,7 @@ class BoardSessionTests(unittest.TestCase):
                 elif keys == command.enter * 2:
                     self.screen = '瀏覽 第 1/1 頁 (100%) 目前顯示: 第 1~1 行'
                 else:
-                    self.screen = f'【看板】 [i]看板設定\n> {self.index} test\n文章列表 (b)進板'
+                    self.screen = f'【板主:tester】 看板《Test》 [i]看板設定\n> {self.index} test\n文章列表 (b)進板'
                 self._decode_screen(self.screen)
                 return next((i for i, target in enumerate(targets) if target.is_match(self.screen, '>')), -1)
 
@@ -1945,6 +1947,3 @@ class BoardSessionTests(unittest.TestCase):
             core.send(' ', [])
         decode.assert_not_called()
         send.assert_not_called()
-
-
-if __name__=='__main__': unittest.main()

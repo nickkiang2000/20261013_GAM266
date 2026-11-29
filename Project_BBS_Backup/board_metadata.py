@@ -30,7 +30,7 @@ def save(db, site, board, snapshot):
     if snapshot.get('board') != board or snapshot.get('complete') is not True:
         raise ValueError('Incomplete board snapshot')
     aids = [row['aid'] for row in snapshot.get('pins', [])]
-    if len(set(aids)) != len(aids) or any(not re.fullmatch(r'[A-Za-z0-9_-]{8}', aid) for aid in aids):
+    if len(set(aids)) != len(aids) or any(not re.fullmatch(r'(?:[A-Za-z0-9_-]{8}|CCNS-E-[0-9]+-[a-f0-9]{16})' if site=='CCNS' else r'[A-Za-z0-9_-]{8}', aid) for aid in aids):
         raise ValueError('Invalid sticky identity')
     with db:
         schema(db)
@@ -78,3 +78,31 @@ def render_rows(db, site, board, *, pins=None):
             label = '<div class="sticky-missing">' + label + '<small>（正文尚未備份）</small></div>'
         items.append('<li class="sticky-entry">' + label + '</li>')
     return ''.join(items)
+
+
+def ccns_star_indices(rows):
+    anchors=[(i,int(m[1])) for i,row in enumerate(rows) if (m:=re.match(r'^\s*>?\s*(\d+)\s+',row))]
+    result=[]
+    for i,row in enumerate(rows):
+        if not sticky_line(row):continue
+        candidates={n+i-pos for pos,n in anchors}
+        if len(candidates)!=1 or next(iter(candidates))<1:raise ValueError('星號列篇號佐證不一致')
+        result.append(next(iter(candidates)))
+    return result
+
+
+def save_selected(db,site,board,snapshot,*,update_title=True,update_pins=True):
+    """Independent heading and sticky controls preserve the unselected fields."""
+    if snapshot.get('board')!=board or snapshot.get('complete') is not True:
+        raise ValueError('Incomplete board snapshot')
+    old=load(db,site,board)
+    if update_pins:
+        value={k:v for k,v in snapshot.items() if k!='rows'}
+        if not update_title:value['title']=old.get('title','')
+        save(db,site,board,value)
+    elif update_title:
+        value=dict(old,board=board,title=snapshot['title'],title_captured_at=datetime.now(timezone(timedelta(hours=8))).isoformat())
+        with db:
+            schema(db)
+            db.execute('INSERT INTO board_metadata VALUES(?,?,?) ON CONFLICT(site,board) DO UPDATE SET data=excluded.data',
+                (site,board,json.dumps(value,ensure_ascii=False)))

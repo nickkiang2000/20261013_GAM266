@@ -13,6 +13,7 @@ from terminal_links import WEB_URL
 from issue_records import report as issue_report
 import issue_records
 import board_metadata
+from screen_backup import entrance_html
 from article_metadata import list_cells, posting_date
 from pathlib import Path
 
@@ -48,6 +49,9 @@ URL_PATTERN = re.compile(r"""https?://[^\s<>"'\x00-\x1f，。！？；：、（�
 
 INDEX_KEYS = r'''
 const boards = Array.from(document.querySelectorAll('.board'), section => ({
+    section,
+    views: Array.from(section.querySelectorAll('[data-archive-view]')),
+    view: null,
     pages: Array.from(section.querySelectorAll('.entries')),
     entries: Array.from(section.querySelectorAll('.entries a')),
     older: section.querySelector('.older'),
@@ -61,6 +65,28 @@ const boards = Array.from(document.querySelectorAll('.board'), section => ({
     position: -1,
 }));
 let activeBoard = null;
+const viewSwitch = document.getElementById('view-switch');
+const viewNames = {entrance: '進版畫面', list: '看板列表', digest: '精華區'};
+function showArchiveView(board, name) {
+    if (!board.views.some(view => view.dataset.archiveView === name)) name = 'list';
+    const leavingEntry = board.section.contains(document.activeElement) && name !== 'list';
+    board.view = name;
+    for (const panel of board.views) panel.hidden = panel.dataset.archiveView !== name;
+    viewSwitch.textContent = viewNames[name] + ' ▸';
+    const next = board.views[(board.views.findIndex(view => view.dataset.archiveView === name) + 1) % board.views.length];
+    viewSwitch.setAttribute('aria-label', '目前：' + viewNames[name] + '；切換至' + viewNames[next.dataset.archiveView]);
+    viewSwitch.title = '按一下或按空白鍵切換至' + viewNames[next.dataset.archiveView];
+    if (leavingEntry) viewSwitch.focus({preventScroll: true});
+    requestAnimationFrame(fitVisibleLists);
+}
+function cycleArchiveView() {
+    if (!activeBoard) return;
+    const next = (activeBoard.views.findIndex(view => view.dataset.archiveView === activeBoard.view) + 1) % activeBoard.views.length;
+    showArchiveView(activeBoard, activeBoard.views[next].dataset.archiveView);
+    window.scrollTo(0, 0);
+}
+viewSwitch.addEventListener('click', cycleArchiveView);
+
 function highlightSubject(board, entry) {
     for (const section of boards) for (const row of section.entries) {
         row.classList.remove('thread-root', 'thread-reply', 'thread-related');
@@ -72,6 +98,31 @@ function highlightSubject(board, entry) {
 }
 
 
+function fitListRows(board) {
+    const list = board.pages[board.currentPage];
+    const count = list?.children.length || 0;
+    if (!count) return;
+    const section = list.closest('.board');
+    const font = parseFloat(getComputedStyle(list).fontSize) || 14;
+    const minimum = Math.ceil(font * 1.25 + 2);
+    const safe = parseFloat(getComputedStyle(document.body).getPropertyValue('--index-bottom-safe')) || 32;
+    const viewport = Math.min(window.innerHeight, window.visualViewport?.height || window.innerHeight);
+    const top = Math.max(0, list.getBoundingClientRect().top + window.scrollY);
+    const available = Math.max(0, viewport - top - safe);
+    let height = Math.max(minimum, Math.min(22, Math.floor(available / count)));
+    section.style.setProperty('--entry-row-height', `${height}px`);
+    // Missing sticky bodies can have a second status line. Account for its
+    // natural height without hiding content or shrinking the font.
+    const measured = Array.from(list.children).reduce((sum, row) => sum + row.getBoundingClientRect().height, 0);
+    const extra = Math.max(0, measured - height * count);
+    height = Math.max(minimum, Math.min(height, Math.floor((available - extra) / count)));
+    section.style.setProperty('--entry-row-height', `${height}px`);
+}
+
+function fitVisibleLists() {
+    for (const board of boards) fitListRows(board);
+}
+
 function showPage(board, page) {
     board.pages[board.currentPage].hidden = true;
     board.currentPage = page;
@@ -81,6 +132,7 @@ function showPage(board, page) {
     board.oldest.disabled = page === 0;
     board.latest.disabled = page === board.pages.length - 1;
     board.label.textContent = `第 ${page + 1}／${board.pages.length} 頁`;
+    fitListRows(board);
 }
 
 function select(board, index, focus = true) {
@@ -91,6 +143,8 @@ function select(board, index, focus = true) {
     document.getElementById('active-board').textContent = board.name;
     document.getElementById('board-title').textContent = board.title;
     document.title = 'BBS時光庫 ' + board.name;
+    showArchiveView(board, 'list');
+    document.querySelector('.index-brand-label').title = 'BBS時光庫 ' + board.name;
     board.position = index;
     const entry = board.entries[index];
     showPage(board, board.pages.indexOf(entry.closest('.entries')));
@@ -132,11 +186,25 @@ function restoreSelection() {
         select(board, board.entries.indexOf(returning));
         if (location.hash.endsWith('/thread')) highlightSubject(board, returning);
     }
-    else if (boards.length) select(boards[0], boards[0].entries.length - 1);
+    else if (boards.length) {
+        const first=boards[0];
+        if (first.entries.length) select(first, first.entries.length - 1);
+        else {
+            activeBoard=first;
+            document.getElementById('active-board').textContent=first.name;
+            document.getElementById('board-title').textContent=first.title;
+        }
+        if (!location.hash) showArchiveView(first, first.views[0].dataset.archiveView);
+        else showArchiveView(first, 'list');
+    }
 }
 restoreSelection();
 window.addEventListener('hashchange', restoreSelection);
 window.addEventListener('pageshow', restoreSelection);
+window.addEventListener('resize', fitVisibleLists);
+window.visualViewport?.addEventListener('resize', fitVisibleLists);
+document.fonts?.ready.then(fitVisibleLists);
+document.addEventListener('toggle', event => { if (event.target.matches?.('.board-entrance')) fitVisibleLists(); }, true);
 let numberInput = '';
 const numberStatus = document.getElementById('number-jump');
 
@@ -145,6 +213,12 @@ document.addEventListener('keydown', event => {
         event.isComposing || !activeBoard || document.getElementById('search-dialog').open ||
         event.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
     const board = activeBoard;
+    if (event.key === ' ') {
+        event.preventDefault();
+        if (!event.repeat) cycleArchiveView();
+        return;
+    }
+    if (event.target === viewSwitch || board.view !== 'list') return;
     if (/^\d$/.test(event.key)) {
         event.preventDefault();
         numberInput = (numberInput + event.key).slice(0, 10);
@@ -450,18 +524,30 @@ body.ansi-article { background: #000; margin: 0 auto; padding: 0; }
 '''
 
 INDEX_STYLE = '''
-body:has(.index-top) { margin: 0; padding: 0; background: #000; max-width: none;
-    --index-head-height: 40px; --entry-columns: min(37.5%, 58ch) minmax(0,1fr);
-    font: 14px/1.65 Consolas, 'Microsoft JhengHei', monospace; }
+body:has(.index-top) { margin: 0; padding: 0 0 var(--index-bottom-safe); background: #000; max-width: none;
+    --index-head-height: 40px; --index-bottom-safe: 32px; --entry-row-height: 22px;
+    --entry-columns: 42ch minmax(0,1fr);
+    font: 14px/1.25 Consolas, 'Microsoft JhengHei', monospace; }
 html:has(.index-top) { background: #000; }
 .index-top { display: flex; justify-content: space-between;
     position: sticky; top: 0; z-index: 20; height: var(--index-head-height); align-items: center;
     padding: 0 8px; background: #0c0a66; white-space: nowrap; box-sizing: border-box; }
 .index-brand, .index-actions { min-width: 0; }
-.index-brand { overflow: hidden; text-overflow: ellipsis; font: 13px/1.5 system-ui; }
+.index-brand { display: flex; gap: 8px; align-items: center; max-width: 32%; font: 13px/1.5 system-ui; }
+.index-brand-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#view-switch { flex: 0 0 auto; font: 12px/1.5 system-ui; padding: 3px 7px; border: 1px solid #7777b8; border-radius: 3px; background: #24216b; color: #fff; cursor: pointer; }
+#view-switch:focus-visible { outline: 2px solid #ff6; outline-offset: 2px; }
+[data-archive-view][hidden] { display: none !important; }
+.entrance-view { padding: 12px; }
+.entrance-view .screen-page { margin: 0 auto 12px; width: fit-content; max-width: 100%; }
+.entrance-view .screen-page h3 { margin: 0 0 4px; color: #b2bfd0; font-size: 12px; }
+.entrance-view .ansi-screen { padding: 0; margin: 0; max-width: 100%; font-size: clamp(8px, calc((100vw - 24px) / 40), 20px); line-height: 1; }
+.entrance-history { margin: 12px auto; max-width: 60rem; }
+.digest-view { padding: 16px; color: #b2bfd0; }
+.digest-view h2 { color: #ffff00; font-size: 18px; }
 .index-actions { text-align: right; font: 11px/1.5 system-ui; }
 #board-title { position: absolute; left: 50%; transform: translateX(-50%); color: #ffff00;
-    text-align: center; font: 17px/1.3 'MingLiU',serif; max-width: 48%;
+    text-align: center; font: 17px/1.3 'MingLiU',serif; max-width: 32%;
     overflow: hidden; text-overflow: ellipsis; }
 #number-jump { position: absolute; top: 100%; left: 8px; background: #0c0a66; z-index: 22; }
 #number-jump:empty { display: none; }
@@ -485,11 +571,12 @@ html:has(.index-top) { background: #000; }
 .board-tools button:disabled { color: #aaa; }
 .board-tools .page-label { padding: 0; color: #000; font-size: inherit; white-space: nowrap; }
 .board .entries { margin: 0; }
-.board .entries a, .board .sticky-missing { padding-top: 4px; padding-bottom: 4px;
-    font: inherit; align-items: start; text-align: left; }
+.board .entries a, .board .sticky-missing { padding-top: 1px; padding-bottom: 1px; min-height: var(--entry-row-height); box-sizing: border-box;
+    font: inherit; align-items: center; text-align: left; }
 .entry-number, .entry-date { font-variant-numeric: tabular-nums; }
-.entry-author { min-width: 0; max-width: 30ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.entry-title { overflow-wrap: anywhere; min-width: 0; color: #999999; }
+.entry-author { min-width: 0; max-width: 14ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.entry-title { display: flex; align-items: baseline; min-width: 0; overflow: hidden; white-space: nowrap; color: #999999; }
+.entry-title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-related .entry-author { color: #ffffff; }
 .thread-root .entry-title { color: #ff0000; }
 .board[data-site="CCNS"] .thread-root .entry-title { color: #00ff00; }
@@ -497,10 +584,11 @@ html:has(.index-top) { background: #000; }
 .board .sticky-missing > small { grid-column: 2; }
 .push-positive { color: #00ff00; } .push-hot { color: #ffff00; }
 .push-boom { color: #ff5555; } .push-negative { color: #bbb; }
-.manual-label { color: #b2bfd0; margin-left: .4em; }
+.manual-label { color: #b2bfd0; margin-left: .4em; flex: 0 0 auto; }
 @media (max-width: 740px) { .title-tools > span { display: none; } }
 @media (max-width: 580px) {
     #board-title, .index-actions { display: none; }
+    .index-brand { max-width: 100%; }
     .board-tools { grid-template-columns: 0 minmax(0,1fr); }
     .entry-columns { visibility: hidden; }
     .board .entries a, .board .sticky-missing { grid-template-columns: minmax(0,1fr); }
@@ -557,6 +645,10 @@ def color_article(site, board, title, post, body, nav):
         notice = f' · {replacements} 處解碼替代字元' if replacements else ''
         metadata += (f'<p class="meta">人工 ANSI 備份 · {escape(manual["encoding"])}{notice}'
                      f' · 原檔 <code>{escape(manual["original"])}</code></p>')
+    if manual and manual.get('source_board'):
+        metadata += '<p class="meta">原始標頭來源板：'+escape(manual['source_board'])+' · 備份目標板：'+escape(board)+'</p>'
+    if post.get('capture_status') == 'page_facsimile':
+        return header+'<p>尚無完整正文備份。請重新下載或人工匯入。</p>'
     if post.get('replaces_manual'):
         original = post['replaces_manual'].get('original', '')
         original_link = (' · <a href="../' + escape(original, quote=True) + '">人工原檔</a>'
@@ -587,7 +679,8 @@ class ArchiveBusyError(RuntimeError):
 @contextmanager
 def archive_lock(folder):
     """An OS-held lock prevents two processes exporting the same archive."""
-    lock_dir=Path(__file__).with_name('log')/'archive-locks'
+    from local_state import LOCK_DIRECTORY
+    lock_dir=LOCK_DIRECTORY
     lock_dir.mkdir(parents=True,exist_ok=True)
     key=sha256(os.path.normcase(str(Path(folder).resolve())).encode()).hexdigest()
     with (lock_dir/(key+'.lock')).open('a+b') as stream:
@@ -610,12 +703,12 @@ def archive_lock(folder):
             else:fcntl.flock(stream,fcntl.LOCK_UN)
 
 
-def export_html(db, folder, progress=None, *, force=False, stats=None, issue_evidence=None):
+def export_html(db, folder, progress=None, *, force=False, stats=None, issue_evidence=None, index_only=False):
     with archive_lock(folder):
-        return _export_html(db,folder,progress,force=force,stats=stats,issue_evidence=issue_evidence)
+        return _export_html(db,folder,progress,force=force,stats=stats,issue_evidence=issue_evidence,index_only=index_only)
 
 
-def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_evidence=None):
+def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_evidence=None, index_only=False):
     articles = folder / 'articles'
     articles.mkdir(exist_ok=True)
     db.execute('''CREATE TABLE IF NOT EXISTS html_render_cache(
@@ -625,7 +718,12 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
     cache_updates = {}
     date_sources = {}
     date_unknown = []
-    renderer = sha256(Path(__file__).read_bytes() + Path(__file__).with_name('ansi_style.py').read_bytes()).hexdigest()
+    from archive_maintenance import detach_fallbacks
+    if not index_only:
+        detach_fallbacks(db,folder)
+        from board_sync import restore_article_titles
+        restore_article_titles(db)
+    renderer = sha256(Path(__file__).read_bytes() + Path(__file__).with_name('ansi_style.py').read_bytes() + Path(__file__).with_name('screen_backup.py').read_bytes()).hexdigest()
 
     def unchanged(path, fingerprint):
         return not force and cached.get(path) == (fingerprint, file_stamp(folder / path))
@@ -706,6 +804,13 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
                     links.append(f'<a id="{link_id}" href="../index.html#a-{neighbor}" hidden>同主題</a>')
             nav = '<nav>' + ''.join(links) + '</nav>'
             relative_path = f'articles/{key}.html'
+            if index_only:
+                if not (folder/relative_path).is_file():raise ValueError('文章 HTML 不存在，請使用完整離線重整')
+                if data is not None:
+                    search_fingerprint.update(json.dumps([key,source_index,title,author,body,post.get('comments')],ensure_ascii=False).encode())
+                    count+=1
+                    if progress:progress(count,total)
+                continue
             fingerprint = sha256(json.dumps([renderer, title, body, data, nav], ensure_ascii=False).encode()).hexdigest()
             if data is not None:
                 search_fingerprint.update(json.dumps([key, source_index, fingerprint]).encode())
@@ -716,7 +821,7 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
                         progress(count, total)
                 continue
             rendered += 1
-            colored = bool(post.get('ansi_lines') or post.get('headerless') or post.get('manual_ansi'))
+            colored = bool(post.get('ansi_lines') or post.get('headerless') or post.get('manual_ansi') or post.get('page_backup'))
             try:
                 if data is None:
                     article = f'{nav}<h1>{escape(title)}</h1>' + article_body(body or title, None)
@@ -759,8 +864,8 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
                 unnumbered.append(entry)
         batches = [unnumbered[start:start + PAGE_SIZE] for start in range(0, len(unnumbered), PAGE_SIZE)]
         batches.extend(numbered_pages[page] for page in sorted(numbered_pages))
-        pins = board_metadata.render_rows(db, site, board, pins=ccns_pins) if site == 'CCNS' else board_metadata.render_rows(db, site, board)
         metadata = board_metadata.load(db, site, board)
+        pins = board_metadata.render_rows(db,site,board,pins=metadata.get('pins',ccns_pins)) if site=='CCNS' else board_metadata.render_rows(db,site,board)
         if not batches and pins: batches = [[]]
         pages = []
         for i, batch in enumerate(batches):
@@ -780,12 +885,14 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
         skipped_count = len(items) - article_count
         board_summaries.append(f'<li>{board_name} · {article_count} 篇正文</li>')
         board_count = f'{article_count} 篇' + (f' · {skipped_count} 筆站上狀態' if skipped_count else '')
+        entrance=entrance_html(db,site,board,standalone=True)
+        entrance_panel=('<div class="entrance-view" data-archive-view="entrance" hidden aria-label="進版畫面">'+entrance+'</div>') if entrance else ''
         sections.append(f'<section class="board" data-site="{escape(site, quote=True)}" data-board="{board_name}" data-title="{escape(metadata.get("title",""), quote=True)}">'
-                        '<div class="board-tools"><div class="entry-columns" aria-hidden="true">'
-                        '<span>編號</span><span>推</span><span>日期</span><span>ID（暱稱）</span></div><div class="title-tools"><span>文章標題</span>'
-                        + pagination + '</div></div>' + ''.join(pages) + '</section>')
+                        + entrance_panel + '<div data-archive-view="list"><div class="board-tools"><div class="entry-columns" aria-hidden="true">'
+                        '<span>編號</span><span>推</span><span>日期</span><span>ID</span></div><div class="title-tools"><span>文章標題</span>'
+                        + pagination + '</div></div>' + ''.join(pages) + '</div><div class="digest-view" data-archive-view="digest" hidden aria-label="精華區"><h2>精華區</h2><p>尚未備份精華區。</p></div></section>')
     index = (f'<style>{INDEX_STYLE}</style><header class="index-top">'
-             '<div class="index-brand">BBS時光庫 <span id="active-board"></span></div>'
+             '<div class="index-brand"><span class="index-brand-label">BBS時光庫 <span id="active-board"></span></span><button id="view-switch" type="button" aria-label="切換檢視">看板列表 ▸</button></div>'
              '<strong id="board-title" aria-live="polite"></strong><div class="index-actions">'
              '<a href="ReadMe.html">操作說明與紀錄</a></div>'
              '<output id="number-jump" class="meta" aria-live="polite"></output></header>'

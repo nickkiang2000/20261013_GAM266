@@ -1,22 +1,14 @@
+from tests.helpers import line, observe, FIXTURES
 import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-
 from ansi_capture import CapturedLine, NumberedArticle
 from scroll_capture import ScrollCapture, overlap_candidates, wrap_prefix
 
 
-def line(text, style=()):
-    return CapturedLine(text, ((text, style),) if style else ())
-
-
-def observe(capture, rows, first, last, end=False):
-    capture.observe(rows, first, last, end)
-
-
-class ScrollTests(unittest.TestCase):
+class ScrollCaptureTests(unittest.TestCase):
     def test_variable_scroll_retains_blanks_and_colors(self):
         rows = [line('alpha', ('f1',)), line('beta'), line(''), line('gamma'), line('delta'), line('omega')]
         capture = ScrollCapture()
@@ -125,7 +117,7 @@ class ScrollTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in keys.call_args_list],[command.enter*2,*[command.down]*3])
 
     def test_real_failed_screen_pairs_have_unique_color_matched_overlap(self):
-        fixtures=json.loads((Path(__file__).parent/'tests/fixtures/scroll_v223.json').read_text(encoding='utf-8'))
+        fixtures=json.loads((FIXTURES/'scroll_v223.json').read_text(encoding='utf-8'))
         # 3660 contains an interactive source-view redraw, tracked separately.
         # The other 28 multi-frame records all have uniquely verifiable seams.
         checked=[]
@@ -153,7 +145,3 @@ class ScrollTests(unittest.TestCase):
         with patch.object(session,'_send_article_key',side_effect=send):
             self.assertIsNone(session._read_numbered_article(lambda:numbering))
         self.assertEqual(count,7)
-
-
-if __name__=='__main__':
-    unittest.main()

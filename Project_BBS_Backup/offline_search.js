@@ -77,7 +77,7 @@ function appendResults() {
         const item = document.createElement('li');
         const link = document.createElement('a');
         link.href = 'articles/' + row.key + '.html';
-        link.textContent = [row.index, row.title, row.author].filter(Boolean).join(' · ');
+        link.textContent = [row.index, row.title, String(row.author || '').split(/[\s(（]/, 1)[0]].filter(Boolean).join(' · ');
         link.tabIndex = -1;
         link.addEventListener('focus', () => {
             if (selectedResult !== link) selectResult(link);

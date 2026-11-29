@@ -1,5 +1,6 @@
 """CCNS Telnet navigation and numbered article capture, isolated from PTT."""
 from collections import Counter, deque
+from itertools import combinations
 import codecs
 import hashlib
 import re
@@ -18,7 +19,7 @@ HOST = 'ccns.cc'
 PORT = 23
 WIDTH, HEIGHT = 80, 24
 AID = re.compile(r'文章代碼\s*[:：]\s*#([A-Za-z0-9_-]{8})(?=\s|$)')
-FOOTER = re.compile(r'瀏覽\s*第\s*(\d+)\s*/\s*(\d+)\s*頁\s*[（(]\s*(\d+)%\s*[）)].*?目前顯示\s*[:：]\s*第\s*(\d+)\s*[~～〜]\s*(\d+)\s*行')
+FOOTER = re.compile(r'瀏覽\s*第\s*(\d+)(?:\s*/\s*(\d+))?\s*頁\s*[（(]\s*(\d+)%\s*[）)].*?目前顯示\s*[:：]\s*第\s*(\d+)\s*[~～〜]\s*(\d+)\s*行')
 PALETTE = ('black','red','green','brown','blue','magenta','cyan','white')
 
 
@@ -259,13 +260,16 @@ def selected_sticky(text):
 def page_extent(text):
     match=FOOTER.search(text.split('\n')[-1])
     if not match:return None
-    page,pages,percent,first,last=map(int,match.groups())
+    page,total,percent,first,last=match.groups()
+    page,percent,first,last=map(int,(page,percent,first,last))
+    pages=int(total) if total else (page if percent==100 else None)
     reported_first=first
     # The old reader can display the first screen as 0~N. It is a start
     # offset, not an extra visible source line. Row count is checked below.
     if first==0 and page==1:first=1
-    if not (1<=page<=pages and 0<=percent<=100 and 1<=first<=last):return None
+    if not (page>=1 and (pages is None or page<=pages) and 0<=percent<=100 and 1<=first<=last):return None
     extent=dict(page=page,pages=pages,percent=percent,first=first,last=last)
+    if total is None:extent['reported_pages']=None
     if reported_first==0:extent['reported_first']=0
     return extent
 
@@ -292,12 +296,32 @@ def local_article_identity(board,number,row):
     return f'CCNS-E-{number}-'+hashlib.sha256(value.encode('utf-8')).hexdigest()[:16]
 
 
+def list_metadata(row):
+    # Locate the whole date before parsing flags: an empty flag column must
+    # never consume the leading zero in 03/18 as a recommendation count.
+    date_start=re.search(r'(?<![0-9])\d{1,2}/\s*\d{1,2}\s+',row)
+    if not date_start:return {}
+    prefix=row[:date_start.start()].strip()
+    if not re.fullmatch(r'(?:[A-Za-z*+!~]{1,3}\d{0,3}|\d{1,3}|爆)?',prefix):return {}
+    match=re.fullmatch(r'(\d{1,2}/\s*\d{1,2})\s+([A-Za-z0-9_-]+)\s+(?:◇|◆|□|⇒|→|=>|Re|轉)(?:\s+(.*)|\s*)',row[date_start.start():])
+    if not match:return {}
+    from article_metadata import list_month_day
+    date=re.sub(r'\s+','',match[1])
+    if not list_month_day(date):return {}
+    count=re.search(r'(\d{1,3}|爆|X[1-9]|XX)$',prefix)
+    return dict(list_date=date,author=match[2],title=(match[3] or '').strip(),
+                push_number=int(count[1]) if count and count[1].isdigit() else (count[1] if count else None),
+                metadata_source='verified_board_list')
+
+
 class NumberedPages:
     def __init__(self):
         self.lines={}
         self.wraps=[]
         self.final=None
         self.frames=0
+        self.partial={}
+        self.failure=None
 
     def add(self, terminal):
         extent=page_extent(terminal.text)
@@ -305,46 +329,90 @@ class NumberedPages:
         physical=terminal.rows()[:-1]
         count=extent['last']-extent['first']+1
         if count>len(physical):raise CCNSError('來源行號超出可見正文，保留待查')
-        # A bright white trailing backslash near the right edge is a
-        # system continuation only when folding also fits the source range.
-        logical=[];wrapped=[];pending=[]
+        # Text or colored-space continuations are the default. A blank
+        # continuation is considered only when the reported range cannot fit.
+        mandatory=set();blank_candidates=[];boundary=False
         for y,runs in enumerate(physical):
             value=''.join(text for text,_ in runs)
             cells=len(value.encode('big5uao',errors='replace'))
-            marker=bool(runs and runs[-1][0]=='\\' and 'f7' in runs[-1][1]
+            marker=bool(runs and runs[-1][0].endswith('\\') and 'f7' in runs[-1][1]
                         and 'hl' in runs[-1][1] and WIDTH-4<=cells-1<WIDTH)
-            marker = marker and y+1<len(physical) and any(
+            if not marker:continue
+            if y==len(physical)-1:
+                boundary=extent['percent']<100
+                continue
+            meaningful=any(text.strip() or (text and any(token.startswith('b') and token!='b0' for token in style))
+                           for text,style in physical[y+1])
+            if meaningful:mandatory.add(y)
+            else:blank_candidates.append(y)
+
+        def fold(markers):
+            logical=[];wrapped=[];pending=[]
+            for y,runs in enumerate(physical):
+                marker=y in markers
+                if marker or (boundary and y==len(physical)-1):
+                    part=[[text,list(style)] for text,style in runs]
+                    part[-1][0]=part[-1][0][:-1]
+                    if not part[-1][0]:part.pop()
+                else:part=runs
+                for text,style in part:
+                    if pending and pending[-1][1]==style:pending[-1][0]+=text
+                    else:pending.append([text,list(style)])
+                if marker:wrapped.append(extent['first']+len(logical)-1)
+                else:logical.append(pending);pending=[]
+            return logical,wrapped
+
+        def fits(logical):
+            # Colored padding is visible article content too.
+            return len(logical)>=count and not any(
                 text.strip() or (text and any(token.startswith('b') and token!='b0' for token in style))
-                for text,style in physical[y+1])
-            part=[[text,list(style)] for text,style in (runs[:-1] if marker else runs)]
-            for text,style in part:
-                if pending and pending[-1][1]==style:pending[-1][0]+=text
-                else:pending.append([text,style])
-            if marker:
-                wrapped.append(extent['first']+len(logical)-1)
-                if y==len(physical)-1:raise CCNSError('折行延伸超出本頁，保留待查')
-            else:
-                logical.append(pending);pending=[]
-        if len(logical)<count or any(''.join(value for value,_ in row).strip() for row in logical[count:]):
-            raise CCNSError('來源行號與正文列數不符')
+                for row in logical[count:] for text,style in row)
+
+        logical,wrapped=fold(mandatory)
+        if not fits(logical):
+            candidates=[]
+            for size in range(1,len(blank_candidates)+1):
+                for extra in combinations(blank_candidates,size):
+                    candidate,wraps=fold(mandatory|set(extra))
+                    if fits(candidate):candidates.append((candidate,wraps))
+                if candidates:break
+            # Never guess between distinct line mappings.
+            if len(candidates)!=1:raise CCNSError('來源行號與正文列數不符')
+            logical,wrapped=candidates[0]
         physical=logical
         first=extent['first']
-        if self.lines and first>max(self.lines):raise CCNSError('翻頁未保留重疊行，無法確認接縫')
-        if not self.lines and first!=1:raise CCNSError('未從文章第一行開始讀取')
+        known=set(self.lines)|set(self.partial)
+        if known and first>max(known):raise CCNSError('翻頁未保留重疊行，無法確認接縫')
+        if not known and first!=1:raise CCNSError('未從文章第一行開始讀取')
+        updates={};partial_updates=dict(self.partial)
         for offset,runs in enumerate(physical[:count]):
             number=first+offset
-            if number in self.lines and visible_runs(self.lines[number])!=visible_runs(runs):
-                raise CCNSError('相同行號的文字或配色不同，保留待查')
-            if number not in self.lines:self.lines[number]=runs
+            is_partial=boundary and offset==len(physical)-1
+            if number in self.partial:
+                prefix=visible_runs(self.partial[number]);observed=visible_runs(runs)
+                if observed[:len(prefix)]!=prefix:
+                    self.failure=dict(source_line=number,accepted=self.partial[number],observed=runs,partial=True)
+                    raise CCNSError('跨頁折行的前段文字或配色不一致，保留待查')
+            if number in self.lines:
+                accepted=visible_runs(self.lines[number]);observed=visible_runs(runs)
+                if (accepted[:len(observed)] if is_partial else accepted)!=observed:
+                    self.failure=dict(source_line=number,accepted=self.lines[number],observed=runs,partial=is_partial)
+                    raise CCNSError('相同行號的文字或配色不同，保留待查')
+            if is_partial:
+                if number not in self.lines:partial_updates[number]=runs
+            else:
+                if number not in self.lines:updates[number]=runs
+                partial_updates.pop(number,None)
+        self.lines.update(updates);self.partial=partial_updates
         self.wraps.extend(wrapped)
         self.frames+=1
         self.final=extent
         return extent
 
-    def post(self, aid, index, board, *, identity_verified=False):
+    def post(self, aid, index, board, *, identity_verified=False, metadata=None):
         e=self.final or {}
         if not (e.get('page')==e.get('pages') and e.get('percent')==100 and self.lines
-                and len(self.lines)==e.get('last') and set(self.lines)==set(range(1,e['last']+1))):
+                and not self.partial and len(self.lines)==e.get('last') and set(self.lines)==set(range(1,e['last']+1))):
             raise CCNSError('尚未核對完整正文與文末')
         lines=[''.join(value for value,_ in self.lines[n]) for n in range(1,len(self.lines)+1)]
         body='\n'.join(lines)
@@ -358,15 +426,54 @@ class NumberedPages:
             author_only=re.fullmatch(r'\s*作者\s*[:：]?\s*([A-Za-z0-9_-]+\s*\(.*\))\s*',lines[0])
             if author_only and title and date and parse_date(date[1]):
                 first=(None,author_only[1],None)
-        if not first or (header_board and header_board.casefold()!=board.casefold() and not identity_verified) or not title or not date:
+        headerless=False
+        if not first or not title or not date:
+            labels=any(re.match(r'\s*(?:作者|標題|時間)(?:\s|[:：])',row) for row in lines[:3])
+            if (not labels and identity_verified and metadata and metadata.get('metadata_source')=='verified_board_list'
+                    and metadata.get('author') and metadata.get('title') and metadata.get('list_date')):
+                headerless=True;first=(None,metadata['author'],None);title=(None,metadata['title']);date=(None,'')
+            else:raise CCNSError('文章首部的看板、作者、標題或時間無法核對')
+        if header_board and header_board.casefold()!=board.casefold() and not identity_verified:
             raise CCNSError('文章首部的看板、作者、標題或時間無法核對')
-        return dict(aid=aid,index=index,board=board,author=first[1],title=title[1],date=date[1],
+        post=dict(aid=aid,index=index,board=board,author=first[1],title=title[1],date=date[1],
                     full_content=body,pass_format_check=True,terminal_verified=True,
                     original_header_board=header_board,soft_wrap_lines=sorted(set(self.wraps)),
                     ansi_lines={str(n-1):runs for n,runs in self.lines.items()},
                     ansi_coverage=dict(matched=len(lines),total=len(lines)),
                     ansi_diagnostics=dict(reader='ccns_numbered_pages',reached_end=True,
                                           frames=self.frames,final_extent=e),comments=[])
+        if headerless:post.update(headerless=True,list_date=metadata['list_date'],metadata_source='verified_board_list')
+        return post
+
+
+class OverlapPages:
+    # An unbroken colored screen chain; always independently reread by the caller.
+    def __init__(self):
+        from scroll_capture import ScrollCapture
+        self.capture=ScrollCapture();self.frames=0;self.final=None;self.failure=None
+    def add(self,terminal):
+        extent=page_extent(terminal.text)
+        if not extent:raise CCNSError('無法辨識 CCNS 文章行號')
+        class Row(str):
+            def __new__(cls,runs):
+                row=super().__new__(cls,''.join(text for text,style in runs));row.color_runs=runs;return row
+        end=extent['percent']==100 and extent['page']==extent['pages']
+        self.capture.observe([Row(row) for row in terminal.rows()[:-1]],extent['first'],extent['last'],end)
+        self.frames+=1;self.final=extent
+        if self.capture.waiting>=6 or (end and self.capture.result is None):
+            self.failure=self.capture.diagnostics()
+            raise CCNSError('逐行畫面重疊無法完整核對，保留待查')
+        return extent
+    def post(self,aid,index,board,*,identity_verified=False,metadata=None):
+        if self.capture.result is None:raise CCNSError('尚未核對完整正文與文末')
+        numbered=NumberedPages()
+        numbered.lines={n:[[text,list(style)] for text,style in runs] for n,(value,runs) in enumerate(self.capture.result,1)}
+        numbered.final=dict(self.final,last=len(numbered.lines));numbered.frames=self.frames
+        numbered.wraps=list(self.capture.wrapped_lines)
+        post=numbered.post(aid,index,board,identity_verified=identity_verified,metadata=metadata)
+        post['ansi_diagnostics'].update(reader='ccns_screen_overlap',reported_final_extent=self.final,
+                                       numbering_basis='verified_screen_overlap',screen_overlap=self.capture.diagnostics())
+        return post
 
 
 class CCNSSession:
@@ -376,6 +483,7 @@ class CCNSSession:
         self.operations=Counter();self.view=None;self.board=None;self.selected=None
         self.capture_mode='page';self.retry_height=None;self.notice=None
         self.cursor='>';self.last_raw=b'';self.samples=deque(maxlen=3);self.last_send=0
+        self.entrance_pages=[];self.capture_entrance=True
 
     def close(self):
         if self.wire:self.wire.close()
@@ -463,7 +571,13 @@ class CCNSSession:
         self.event('ccns_navigation',step='boards_opened')
         self._command('s',lambda s:bool(re.search(r'看板|板名|版名|搜尋|名稱',s)))
         self.event('ccns_navigation',step='board_search_prompt')
-        self._command(board+'\r',lambda s:is_list(s,board))
+        text=self._command(board+'\r',lambda s:is_list(s,board) or '請按任意鍵' in s)
+        for _ in range(16):
+            if is_list(text,board):break
+            if self.capture_entrance:
+                self.entrance_pages.append(dict(rows=self.terminal.rows(),screen=text))
+            text=self._command(' ',lambda s:is_list(s,board) or '請按任意鍵' in s)
+        else:raise CCNSError('進版畫面超過上限，已停止送鍵')
         self.board=board;self.view='list'
         self.event('ccns_board_ready',board=board)
 
@@ -521,6 +635,7 @@ class CCNSSession:
         self._list_command(keys,board)
         number,row=selected_row(self.terminal.text)
         sticky=selected_sticky(self.terminal.text)
+        metadata=list_metadata(row)
         if index is not None and number!=index:raise CCNSError('列表篇號與要求不符')
         self.event('ccns_navigation',step='article_query',index=number)
         self.view='query_pending'
@@ -540,7 +655,7 @@ class CCNSSession:
                     raise CCNSError('無 AID 文章返回列表後識別資料已變更')
                 if aid and found!=aid:raise CCNSError('無 AID 文章的列表識別資料已變更')
                 self.selected=dict(aid=found,index=number,is_lock=False,ccns_sticky=sticky,
-                                   identity_kind='ccns_e_without_aid',source_aid=None)
+                                   identity_kind='ccns_e_without_aid',source_aid=None,**metadata)
                 self.operations['post_queries']+=1
                 return dict(self.selected)
             self.view='query_notice'
@@ -555,23 +670,32 @@ class CCNSSession:
         found=AID.search(text)[1]
         self.view='query'
         if aid and found!=aid:raise CCNSError('文章代碼與要求不符')
-        self.selected=dict(aid=found,index=number,is_lock=False,ccns_sticky=sticky)
+        self.selected=dict(aid=found,index=number,is_lock=False,ccns_sticky=sticky,**metadata)
         self.operations['post_queries']+=1
         self._return_to_list()
         return dict(self.selected)
 
-    def read_colored_post(self, board, aid, *, _verify_local=True):
+    def _read_colored_post(self, board, aid, *, _verify_local=True, _line_mode=False, _retry_line=True, _overlap=False, _stabilized=False):
         current=self.get_post(board,aid=aid,query=True)
-        collector=NumberedPages();self.samples.clear();unknown=self.terminal.unknown;hyperlinks=self.terminal.hyperlinks
+        collector=OverlapPages() if _overlap else NumberedPages()
+        self.samples.clear();unknown=self.terminal.unknown;hyperlinks=self.terminal.hyperlinks
         self.view='article'
         first_sample=None
         try:
             self._command('\x1b[C',lambda s:page_extent(s) is not None)
+            initial=page_extent(self.terminal.text)
+            if initial['percent']<100 and (_overlap or _stabilized or initial.get('reported_pages',0) is None):
+                self._command('G',lambda s:page_extent(s) is not None)
+                for final_step in range(3):
+                    if page_extent(self.terminal.text)['percent']==100:break
+                    self._command('\x1b[6~',lambda s:page_extent(s) is not None)
+                else:raise CCNSError('閱讀器尚未確認文末排版，保留待查')
+                self._command('g',lambda s:(page_extent(s) or {}).get('first')==1)
             for step in range(5000):
                 self.check_stop()
                 if page_extent(self.terminal.text):
                     self.samples.append(dict(raw=self.last_raw,screen='\n'.join(''.join(v for v,_ in r) for r in self.terminal.rows()),
-                                             colors=self.terminal.rows(),height=HEIGHT,key='open' if step==0 else 'PageDown'))
+                                             colors=self.terminal.rows(),height=HEIGHT,key='open' if step==0 else ('ArrowDown' if _line_mode else 'PageDown')))
                 if first_sample is None and self.samples:first_sample=self.samples[0]
                 if self.terminal.unknown!=unknown:raise CCNSError('正文含未支援的終端控制碼')
                 if self.terminal.hyperlinks!=hyperlinks:raise CCNSError('正文含隱藏超連結目標，保留待查避免截短網址')
@@ -580,28 +704,36 @@ class CCNSSession:
                 # 99% -> 100% can change the page/first line while keeping
                 # the same final line. Full continuity is checked by post().
                 if extent['page']==extent['pages'] and extent['percent']==100:break
-                if previous and extent['last']<=previous['last']:raise CCNSError('翻頁後行號未前進')
-                self._command('\x1b[6~',lambda s:page_extent(s) is not None)
-                self.operations['article_pages']+=1
+                if not _overlap and previous and extent['last']<=previous['last']:raise CCNSError('翻頁後行號未前進')
+                self._command('\x1b[B' if _line_mode else '\x1b[6~',lambda s:page_extent(s) is not None)
+                self.operations['article_lines' if _line_mode else 'article_pages']+=1
             else:raise CCNSError('文章超過首版讀取頁數上限')
             self._return_to_list()
             verified=self.get_post(board,index=current['index'],query=True)
             if verified['aid']!=aid:raise CCNSError('讀完後文章代碼已變更，未存檔')
-            post=collector.post(aid,current['index'],board,identity_verified=True)
+            metadata=current if all(current.get(key)==verified.get(key) for key in ('author','title','list_date')) else None
+            post=collector.post(aid,current['index'],board,identity_verified=True,metadata=metadata)
+            post['ansi_diagnostics']['scroll_mode']='line' if _line_mode else 'page'
             post['ccns_sticky']=bool(verified.get('ccns_sticky'))
-            if current.get('identity_kind')=='ccns_e_without_aid':
-                post.update(identity_kind='ccns_e_without_aid',source_aid=None,local_identity=aid)
-                if _verify_local:
-                    repeat=self.read_colored_post(board,aid,_verify_local=False)
-                    if (post['full_content']!=repeat['full_content'] or
-                            {n:visible_runs(r) for n,r in post['ansi_lines'].items()}!=
-                            {n:visible_runs(r) for n,r in repeat['ansi_lines'].items()}):
-                        raise CCNSError('無 AID 文章兩次讀取的正文或配色不一致，保留待查')
-                    post['ansi_diagnostics']['identity_verification']='same_list_identity_and_two_complete_reads'
+            post['push_number']=verified.get('push_number')
+            local_identity=current.get('identity_kind')=='ccns_e_without_aid'
+            if local_identity:post.update(identity_kind='ccns_e_without_aid',source_aid=None,local_identity=aid)
+            if _verify_local and (local_identity or _overlap or _stabilized or post.get('headerless')):
+                repeat=self._read_colored_post(board,aid,_verify_local=False,_line_mode=_line_mode,
+                                              _retry_line=False,_overlap=_overlap,_stabilized=_stabilized)
+                if (post['full_content']!=repeat['full_content'] or
+                        {n:visible_runs(r) for n,r in post['ansi_lines'].items()}!=
+                        {n:visible_runs(r) for n,r in repeat['ansi_lines'].items()}):
+                    raise CCNSError('文章兩次讀取的正文或配色不一致，保留待查')
+                post['ansi_diagnostics']['identity_verification']='same_identity_and_two_complete_reads'
             return post
         except CCNSError as exc:
             diagnostic=dict(reader='ccns_numbered_pages',frames=collector.frames,
-                            final_extent=collector.final,reason=str(exc))
+                            final_extent=collector.final,reason=str(exc),scroll_mode='line' if _line_mode else 'page')
+            if collector.failure:diagnostic['failed_seam']=collector.failure
+            if (not self.samples and not is_list(self.terminal.text,board) and not is_main(self.terminal.text)
+                    and not re.search(r'請輸入.*(?:代號|帳號|密碼)|password',self.terminal.text,re.I)):
+                self.samples.append(dict(raw=self.last_raw,screen=self.terminal.text,colors=self.terminal.rows(),height=HEIGHT,key='open_unrecognized'))
             if self.samples:
                 samples=list(self.samples)
                 if first_sample is not None and not any(sample is first_sample for sample in samples):
@@ -609,4 +741,169 @@ class CCNSSession:
                 path=save_reading_capture(board,aid,'ccns_page',samples,diagnostic,str(exc))
                 if path:diagnostic['capture_file']=str(path)
             exc.capture_diagnostics=diagnostic
+            recoverable=str(exc) in ('相同行號的文字或配色不同，保留待查','來源行號與正文列數不符','跨頁折行的前段文字或配色不一致，保留待查')
+            if _retry_line and not _overlap and recoverable:
+                self._return_to_list()
+                self.check_stop()
+                self.event('ccns_line_retry',index=current['index'],aid=aid,reason=str(exc),retry_mode='screen_overlap' if _stabilized else 'stabilized_page')
+                try:
+                    post=self._read_colored_post(board,aid,_verify_local=_verify_local,
+                                                _line_mode=_stabilized,_retry_line=not _stabilized,_overlap=_stabilized,_stabilized=True)
+                except CCNSError as retry_error:
+                    retry_error.capture_diagnostics=dict(getattr(retry_error,'capture_diagnostics',{}),page_failure=diagnostic)
+                    raise
+                post['ansi_diagnostics']['page_fallback']=diagnostic
+                post['ansi_diagnostics'].setdefault('read_fallbacks',[]).insert(0,diagnostic)
+                return post
             raise
+
+
+    def capture_board_entrance(self, board):
+        """Use the b entry documented by the station's h board help."""
+        self._enter(board)
+        if self.entrance_pages:
+            self.entrance_status='saved';return list(self.entrance_pages)
+        unknown=self.terminal.unknown
+        def ready(text):return is_list(text,board) or '請按任意鍵' in text or page_extent(text) is not None
+        text=self._command('b',ready,timeout=8)
+        if is_list(text,board):self.entrance_status='not_present';return []
+        self.view='entrance'
+        if '本看板尚無' in text and '備忘錄' in text and '請按任意鍵' in text:
+            self._command(' ',lambda t:is_list(t,board));self.view='list'
+            self.entrance_status='not_configured';return []
+        pages=[]
+        try:
+            if page_extent(text):
+                from screen_backup import PageSequence
+                sequence=PageSequence()
+                for _ in range(1000):
+                    self.check_stop()
+                    if self.terminal.unknown!=unknown:raise CCNSError('進版畫面含未支援控制碼')
+                    if sequence.add(self.terminal.rows(),page_extent(self.terminal.text)):break
+                    self._command('\x1b[6~',lambda t:page_extent(t) is not None)
+                else:raise CCNSError('進版畫面超過頁數上限')
+                pages=sequence.pages
+            else:
+                for _ in range(16):
+                    self.check_stop()
+                    if self.terminal.unknown!=unknown:raise CCNSError('進版畫面含未支援控制碼')
+                    pages.append(dict(rows=self.terminal.rows(),screen=self.terminal.text))
+                    text=self._command(' ',ready)
+                    if is_list(text,board):self.view='list';break
+                    if '請按任意鍵' not in text:raise CCNSError('進版畫面翻頁格式已變更')
+                else:raise CCNSError('進版畫面超過頁數上限')
+        except ValueError as exc:raise CCNSError(str(exc)) from exc
+        finally:
+            if self.view=='entrance':
+                if page_extent(self.terminal.text):self._command('\x1b[D',lambda t:is_list(t,board));self.view='list'
+                elif '請按任意鍵' in self.terminal.text:
+                    self._command(' ',lambda t:is_list(t,board));self.view='list'
+        if not self.confirm_list(board):raise CCNSError('進版畫面擷取後未能確認原看板列表')
+        self.entrance_status='saved';return pages
+
+    def capture_board_metadata(self, board):
+        """CCNS stars replace indices in place, so scan the entire numbered list."""
+        from board_metadata import heading, ccns_star_indices
+        self._enter(board)
+        newest=self.get_newest_index(board=board)
+        title=heading(self.terminal.text,board)
+        stars=set();seen=set();previous_low=None;inventory={}
+        for _ in range(1000):
+            self.check_stop()
+            text=self.terminal.text
+            rows=text.splitlines()[3:-1]
+            signature=tuple(row.lstrip(' >') for row in rows)
+            if signature in seen:raise CCNSError('全板置底盤點未能向前翻頁，保留舊快照')
+            seen.add(signature)
+            page_stars=ccns_star_indices(rows)
+            stars.update(page_stars)
+            anchors=[int(m[1]) for row in rows if (m:=re.match(r'^\s*>?\s*(\d+)\s+',row))]
+            if not anchors:raise CCNSError('置底盤點缺少篇號佐證')
+            low,high=min([*anchors,*page_stars]),max([*anchors,*page_stars])
+            if len(anchors)+len(page_stars)!=high-low+1:
+                raise CCNSError('盤點畫面的篇號不連續，保留舊快照')
+            if previous_low is not None and (low>=previous_low or high<previous_low-1):
+                raise CCNSError('盤點翻頁遺漏篇號範圍，保留舊快照')
+            previous_low=low
+            for position,row in enumerate(rows):
+                m=re.match(r'^\s*>?\s*(\d+|[★☆*])\s+(.*)',row)
+                if not m:continue
+                if m[1].isdigit():number=int(m[1])
+                else:
+                    anchor=next(( (j,int(a[1])) for j,r in enumerate(rows) if (a:=re.match(r'^\s*>?\s*(\d+)\s+',r))),None)
+                    number=anchor[1]+position-anchor[0]
+                data=list_metadata(m[2])
+                if not data:continue
+                data=dict(data,index=number,ccns_sticky=not m[1].isdigit())
+                before=inventory.get(number)
+                if before and any(before.get(k)!=data.get(k) for k in ('author','title','list_date','ccns_sticky')):
+                    raise CCNSError('盤點期間列表文章資料已變更，保留舊快照')
+                inventory[number]=data
+            self.event('ccns_board_scan',scanned=newest-low+1,total=newest)
+            if low==1:break
+            self._list_command('\x1b[5~',board)
+        else:raise CCNSError('全板置底盤點超過頁數上限')
+        pins=[]
+        for index in sorted(stars):
+            selected=self.get_post(board,index=index,query=True)
+            if not selected.get('ccns_sticky'):raise CCNSError('盤點期間星號狀態已變更，保留舊快照')
+            pins.append(dict(selected))
+        if self.get_newest_index(board=board)!=newest:
+            raise CCNSError('盤點期間文章數已變更，保留舊快照')
+        return dict(board=board,title=title,pins=pins,complete=True,scan='whole_numbered_list',newest=newest,rows=list(inventory.values()))
+
+    def read_colored_post(self, board, aid, **options):
+        try:
+            return self._read_colored_post(board,aid,**options)
+        except CCNSError as exc:
+            eligible=('相同行號的文字或配色不同，保留待查','來源行號與正文列數不符',
+                      '跨頁折行的前段文字或配色不一致，保留待查',
+                      '逐行畫面重疊無法完整核對，保留待查')
+            if str(exc) not in eligible or options.get('_retry_line') is False:raise
+            self._return_to_list()
+            self.event('ccns_facsimile_retry',aid=aid,reason=str(exc))
+            try:
+                post=self.read_page_backup(board,aid)
+            except ValueError as invalid:
+                error=CCNSError(str(invalid))
+                error.capture_diagnostics=dict(reader='ccns_page_facsimile',reason=str(invalid))
+                raise error from invalid
+            post['ansi_diagnostics']['strict_failure']=getattr(exc,'capture_diagnostics',{'reason':str(exc)})
+            return post
+
+    def read_page_backup(self, board, aid):
+        from screen_backup import PageSequence, same_pages
+        captures=[];identities=[]
+        for repeat in range(2):
+            current=self.get_post(board,aid=aid,query=True)
+            identities.append(current)
+            unknown=self.terminal.unknown;hyperlinks=self.terminal.hyperlinks
+            self.view='article'
+            try:
+                self._command('\x1b[C',lambda s:page_extent(s) is not None)
+                if (page_extent(self.terminal.text) or {}).get('percent')!=100:
+                    self._command('G',lambda s:(page_extent(s) or {}).get('percent')==100)
+                if (page_extent(self.terminal.text) or {}).get('page')!=1:
+                    self._command('g',lambda s:(page_extent(s) or {}).get('page')==1)
+                sequence=PageSequence()
+                for _ in range(1000):
+                    self.check_stop()
+                    if unknown!=self.terminal.unknown or hyperlinks!=self.terminal.hyperlinks:
+                        raise CCNSError('逐頁原貌含未支援控制碼或隱藏連結，未存檔')
+                    done=sequence.add(self.terminal.rows(),page_extent(self.terminal.text))
+                    if done:break
+                    self._command('\x1b[6~',lambda s:page_extent(s) is not None)
+                else:raise CCNSError('逐頁原貌超過頁數上限')
+                captures.append(sequence.pages)
+            finally:
+                self._return_to_list()
+            verified=self.get_post(board,index=current['index'],query=True)
+            if any(verified.get(k)!=current.get(k) for k in ('aid','index','author','title','list_date')):
+                raise CCNSError('逐頁原貌讀取前後文章身分不同，未存檔')
+        if identities[0]!=identities[1] or not same_pages(*captures):
+            raise CCNSError('兩次逐頁原貌的頁序、文字或配色不同，未存檔')
+        pages=captures[0];current=identities[0]
+        body='\n'.join('\n'.join(''.join(t for t,_ in row) for row in page['rows'][:-1]) for page in pages)
+        return dict(current,full_content=body,pass_format_check=True,terminal_verified=True,
+                    capture_status='page_facsimile',page_backup=dict(pages=pages,identity_verified=True,two_reads=True),
+                    ansi_diagnostics=dict(reader='ccns_page_facsimile',reached_end=True,assembly='separate_pages'))

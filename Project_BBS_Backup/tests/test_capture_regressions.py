@@ -3,14 +3,13 @@ import unittest
 from collections import deque
 from pathlib import Path
 from unittest.mock import patch
-
 import app
 import local_state
 from scroll_capture import ScrollCapture, visible_row, overlap_candidates
-from test_scroll_capture import line, observe
+from tests.helpers import line, observe
 
 
-class PatchTests(unittest.TestCase):
+class CaptureCompatibilityTests(unittest.TestCase):
     def test_only_terminal_tail_controls_are_normalized(self):
         for count in (1,2,4,6):
             self.assertEqual(visible_row(('same text'+'\x08'*count,())),('same text',()))
@@ -114,6 +113,3 @@ class PatchTests(unittest.TestCase):
         self.assertEqual({v['code'] for v in issues},{'coverage_incomplete','end_unconfirmed','control_code_residue','unmapped_url_targets'})
         self.assertEqual(issues[-1]['targets'],['https://example.com/full/'])
         self.assertFalse(app.manual_capture_ready(post))
-
-
-if __name__=='__main__':unittest.main()

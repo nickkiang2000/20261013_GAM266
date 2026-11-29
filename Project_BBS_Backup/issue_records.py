@@ -152,7 +152,8 @@ def matching_test(db, directory, site, board, aid, last_seen):
 
 def report(db, evidence=None):
     verified, ambiguous = evidence if evidence else ({}, {})
-    samples = Path(__file__).resolve().parent / 'test-downloads'
+    from local_state import TEST_DOWNLOAD_DIRECTORY
+    samples = TEST_DOWNLOAD_DIRECTORY
     colors = {(site, board, aid) for site, board, aid in db.execute(
         'SELECT site,board,aid FROM color_line_checks')}
     read_details = {}
@@ -182,7 +183,7 @@ def report(db, evidence=None):
                 continue
         entries.append((site, board, idx, aid,
                         'HTML 呈現失敗' if key.startswith('html:') else
-                        ('人工備份，自動讀取待查' if manual else
+                        ('人工正文可讀；自動讀取歷史待查' if manual else
                          '讀取待查，保留已存文章' if saved else '未能下載／確認全文'),
                         reason, saved[0] if saved else None,
                         f'{attempts} 次；最近 {datetime.fromtimestamp(last):%Y-%m-%d %H:%M:%S}' +
@@ -251,3 +252,73 @@ def resolve_stale_index_issues(db, evidence):
             if (verified.get((site,board,index,aid),0) > last and post.get('full_content')
                     and coverage.get('total',0)>0 and coverage.get('matched')==coverage['total']):
                 db.execute('DELETE FROM article_issues WHERE site=? AND board=? AND issue_key=?',(site,board,key))
+
+
+
+def resolve_stale_ccns_local_issues(db, evidence, directory):
+    """Retire obsolete local-key errors only with a newer successful capture
+    and matching first-screen author/title/time evidence. No index-only deletion."""
+    verified=evidence[0] if evidence else {}
+    candidates={}
+    for board,key,index,old_aid,last in db.execute(
+            "SELECT board,issue_key,idx,aid,last_seen FROM article_issues WHERE site='CCNS' AND aid LIKE 'CCNS-E-%' AND issue_key NOT LIKE 'html:%'"):
+        rows=db.execute("SELECT aid,data FROM articles WHERE site='CCNS' AND board=? AND source_index=?",(board,index)).fetchall()
+        if len(rows)!=1:continue
+        new_aid,raw=rows[0]
+        if new_aid==old_aid or not re.fullmatch(r'CCNS-E-'+str(index)+r'-[a-f0-9]{16}',str(new_aid)):continue
+        try:post=json.loads(raw)
+        except (ValueError,TypeError):continue
+        coverage=post.get('ansi_coverage') or {}
+        if (post.get('identity_kind')!='ccns_e_without_aid' or not post.get('full_content')
+                or coverage.get('total',0)<=0 or coverage.get('matched')!=coverage['total']
+                or (post.get('ansi_diagnostics') or {}).get('reached_end') is not True
+                or verified.get(('CCNS',board,index,new_aid),0)<=last):continue
+        candidates[board,index,old_aid]=(key,new_aid,post,last)
+    if not candidates:return []
+    directory=Path(directory);readings=(directory/'readings').resolve();references={};successes={}
+    current_identities={(board,index,values[1]) for (board,index,old_aid),values in candidates.items()}
+    for path in sorted(directory.glob('*.log')):
+        board=None
+        try:
+            with path.open(encoding='utf-8',errors='replace') as log:
+                for line in log:
+                    try:event=json.loads(line)
+                    except ValueError:continue
+                    if not isinstance(event,dict):continue
+                    if event.get('event')=='start':board=event.get('board') if event.get('site')=='CCNS' else None
+                    identity=(board,event.get('index'),event.get('aid'))
+                    if (identity in current_identities and event.get('event')=='article'
+                            and event.get('returned_index')==event.get('index')
+                            and event.get('outcome') in ('saved','updated','unchanged')):
+                        try:timestamp=datetime.fromisoformat(event['time']).timestamp()
+                        except (KeyError,TypeError,ValueError):timestamp=0
+                        successes[identity]=max(timestamp,successes.get(identity,0))
+                    if event.get('event')!='article' or identity not in candidates:continue
+                    capture=event.get('capture') or {}
+                    filename=capture.get('capture_file') if isinstance(capture,dict) else None
+                    if isinstance(filename,str):
+                        from local_state import resolve_reading_capture
+                        candidate=resolve_reading_capture(filename,directory)
+                        if candidate is not None:references[identity]=candidate
+        except OSError:continue
+    from ccns_session import page_extent
+    resolved=[]
+    with db:
+        for identity,path in references.items():
+            board,index,old_aid=identity;key,new_aid,post,last=candidates[identity]
+            if successes.get((board,index,new_aid),0)<=last:continue
+            try:
+                capture=json.loads(path.read_text(encoding='utf-8'))
+                if capture.get('board')!=board or capture.get('aid')!=old_aid or capture.get('mode')!='ccns_page':continue
+                expected=[row.rstrip() for row in post['full_content'].splitlines()[:3]]
+                if len(expected)!=3:continue
+                matched=False
+                for frame in capture.get('frames',[]):
+                    screen=frame.get('screen','');extent=page_extent(screen)
+                    if (extent and extent['page']==1 and extent['first']==1
+                            and [row.rstrip() for row in screen.splitlines()[:3]]==expected):matched=True;break
+                if not matched:continue
+            except (OSError,ValueError,TypeError,KeyError,AttributeError):continue
+            db.execute("DELETE FROM article_issues WHERE site='CCNS' AND board=? AND issue_key=?",(board,key))
+            resolved.append(dict(index=index,old_aid=old_aid,aid=new_aid))
+    return resolved
