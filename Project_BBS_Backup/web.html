@@ -11,6 +11,7 @@ a { color: #b5edff; }
            gap: 8px; margin-bottom: 10px; padding: 8px 12px; background: #0c0a66; }
 h2 { font-size: 1.12rem; margin: 0; }
 main { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+[hidden] { display:none !important; }
 form, section, dialog { background: #10121a; padding: 12px; border: 1px solid #343952; }
 form { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 9px; }
 label { display: block; grid-column: span 2; min-width: 0; }
@@ -24,14 +25,26 @@ button { padding: 5px 9px; font: inherit; color: inherit; background: #202441;
 button:disabled { cursor: default; }
 input:disabled, select:disabled { opacity: .5; }
 #start-error { color: #ffadad; }
-#run { color: #ffffa0; background: #141488; border-color: #5353bc; }
+#run, #digest-download { color: #ffffa0; background: #141488; border-color: #5353bc; }
 #run:disabled { opacity: .5; }
 #stop[data-result="done"], #stop[data-result="stopped"] { background: #a12635; color: #fff; border-color: #e76b78; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .form-row { display: grid; grid-column: 1 / -1; gap: 9px; align-items: start; }
-.login-fields { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.login-fields { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.digest-path-fields { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 14px; align-items: end; }
+.digest-options { display: flex; gap: 12px; align-self: end; }
+.digest-path-fields > label { grid-column: auto; }
+.digest-all-label { display: flex; align-items: center; gap: 5px; min-height: 35px; }
+#digest-tree details { margin: 0; font: inherit; color: inherit; }
+#digest-tree .digest-line { display: flex; align-items: baseline; padding: 1px 0; gap: 6px; list-style: none; }
+#digest-tree summary::-webkit-details-marker { display: none; }
+#digest-tree .digest-line::before { content: ''; flex: 0 0 16px; width: 16px; }
+#digest-tree summary.digest-line::before { content: '▶'; }
+#digest-tree details[open] > summary.digest-line::before { content: '▼'; }
+#digest-tree .digest-line > input { flex: 0 0 auto; margin: 0; align-self: center; }
+#digest-tree .digest-line > span { min-width: 0; overflow-wrap: anywhere; }
 .scan-fields { grid-template-columns: minmax(0, 1.22fr) minmax(0, .86fr) minmax(0, 1fr) minmax(0, 1.24fr); }
-.backup-fields { align-items: end; grid-template-columns: minmax(0, 2.25fr) minmax(0, 1fr) minmax(6em, .75fr); }
+.backup-fields { align-items: end; grid-template-columns: minmax(0,2fr) minmax(6em,1fr) minmax(4em,.6fr); }
 .board-updates { display: grid; gap: 3px; align-self: end; min-width: 0; }
 .board-refresh { white-space: normal; display: flex; align-items: center; gap: .3em; align-self: end; min-height: 22px; }
 .board-refresh span { white-space: nowrap; }
@@ -92,7 +105,7 @@ html[data-theme="light"] .heading, html[data-theme="light"] .status-header { bac
 html[data-theme="light"] h1, html[data-theme="light"] a { color: #215987; }
 html[data-theme="light"] :is(form,section,dialog) { background: #fff; border-color: #d9e2ec; }
 html[data-theme="light"] :is(input:not([type=checkbox]),select,button) { background: #fff; border-color: #98a9bc; }
-html[data-theme="light"] #run { color: #fff; background: #215987; }
+html[data-theme="light"] #run, #digest-download { color: #fff; background: #215987; }
 html[data-theme="light"] :is(.hint,details) { color: #485c6f; }
 html[data-theme="light"] .pipeline li { background: #edf3f8; }
 html[data-theme="light"] .pipeline strong { color: #16446d; }
@@ -107,6 +120,7 @@ html[data-theme="light"] .notice { background: #fff; color: #172b3d; }
 }
 @media (max-width: 600px) {
     .backup-fields { align-items: end; grid-template-columns: 1fr; }
+    .digest-path-fields { grid-template-columns: minmax(0,1fr); }
     .login-fields, .scan-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .repair-search { grid-template-columns: minmax(0, 1fr) auto; }
     .repair-search label:last-child { grid-column: 1 / -1; }
@@ -130,6 +144,31 @@ html[data-theme="light"] .notice { background: #fff; color: #172b3d; }
     <label>版名<input name="board" required pattern="[A-Za-z0-9_.\-]{1,30}"></label>
     <label>帳號<input name="user" required autocomplete="off"></label>
     <label>密碼<input name="password" type="password" required autocomplete="new-password"></label>
+<label>備份內容<select id="content-kind"><option value="articles">版面文章</option><option value="digest">精華區</option></select></label>
+</div>
+<div class="form-row backup-fields">
+    <label>備份目錄（子目錄自動生成）
+        <div class="folder-control">
+            <input name="folder" required placeholder="D:\BBS_Backup\" aria-describedby="folder-suffix">
+            <span class="folder-suffix" id="folder-suffix" hidden></span>
+        </div>
+    </label>
+    <label>下載方式<select name="backup_mode"><option value="fill">補齊備份</option><option value="recheck">重新核對</option></select></label>
+    <div class="board-updates">
+        <label class="board-refresh"><input type="checkbox" name="sync_board_info" checked title="同步看板標題、置底與靜態進版畫面；CCNS 另盤點全板推文數，僅在標題無法直接對應時核對 AID，保留核對快取。"><span>看板資訊<br>同步</span></label>
+    </div>
+</div>
+<div id="digest-controls" class="wide" hidden>
+<div class="digest-path-fields">
+<label id="digest-path-label">下載數字路徑（可填多組）<input id="digest-paths" placeholder="例如 2-6,2-2" title="例如 2-6；資料夾包含所有子層。下載全區請勾選全部精華區。"></label>
+<div class="digest-options"><label class="digest-all-label"><input type="checkbox" id="digest-update"> 目錄更新</label><label class="digest-all-label"><input type="checkbox" id="digest-all"> 全部下載</label></div>
+</div>
+
+
+<div id="digest-tree" style="max-height:24rem;overflow:auto;border:1px solid #343952;padding:8px" aria-label="精華區目錄">尚未載入目錄。</div>
+<p id="digest-summary" class="hint" aria-live="polite"></p>
+
+
 </div>
 <div class="form-row scan-fields">
     <label>起始編號<input name="start" id="scan-start" type="text" value="0" required autocomplete="off"
@@ -142,20 +181,9 @@ html[data-theme="light"] .notice { background: #fff; color: #172b3d; }
         <output class="range-value" id="range-preview" aria-labelledby="range-caption" for="scan-start scan-count-input scan-direction">登入後確認最新編號</output>
     </div>
 </div>
-<div class="form-row backup-fields">
-    <label>備份完整目錄（子目錄自動生成）
-        <div class="folder-control">
-            <input name="folder" required placeholder="D:\BBS_Backup\" aria-describedby="folder-suffix">
-            <span class="folder-suffix" id="folder-suffix" hidden></span>
-        </div>
-    </label>
-    <label>下載方式<select name="backup_mode"><option value="fill">補齊備份</option><option value="recheck">重新核對</option></select></label>
-    <div class="board-updates">
-        <label class="board-refresh"><input type="checkbox" name="sync_board_info" checked title="同步看板標題、置底與靜態進版畫面；CCNS 另盤點全板推文數，僅在標題無法直接對應時核對 AID，保留核對快取。"><span>看板資訊<br>同步</span></label>
-    </div>
-</div>
 <p id="ccns-note" hidden></p>
 <div class="download-actions wide">
+    <div class="download-action" id="digest-action" hidden><button type="button" id="digest-download">登入下載續傳</button><p id="digest-conditions" class="hint destination"></p></div>
     <div class="download-action">
         <button id="run" aria-describedby="new-summary">登入新下載</button>
         <p id="new-summary" class="hint destination"></p>
@@ -206,7 +234,7 @@ html[data-theme="light"] .notice { background: #fff; color: #172b3d; }
     <li>網站掃描<strong id="scan-count">—</strong></li>
     <li>無更新<strong id="unchanged-count">0</strong></li>
     <li>已更新<strong id="updated-count">0</strong></li>
-    <li>待核色<strong id="color-count">0</strong></li>
+    <li>待查<strong id="color-count">0</strong></li>
 </ol>
 <p id="range-count"></p>
 <details id="issue-details" hidden><summary id="review-count">處理明細</summary><ul id="issues" class="issues" hidden></ul></details></div>
@@ -278,6 +306,10 @@ function updateDownloadButtons() {
     exportButton.disabled = running;
     testButton.disabled = running || Boolean(limit);
     updateRepairButtons();
+    document.getElementById('shutdown-app').disabled=running;
+    for(const id of ['digest-download'])document.getElementById(id).disabled=running || Boolean(limit) || form.elements.site.value==='CCNS';
+    document.getElementById('digest-update').disabled=running;
+    document.getElementById('digest-all').disabled=running;
     const status = document.getElementById('rate-status');
     status.hidden = !limit;
     if (limit) {
@@ -360,21 +392,21 @@ function showResult(state) {
     lastNoticeTask = state.task_id;
     if (getSetting('sessionStorage', 'bbs-last-result') === state.task_id) return;
     setSetting('sessionStorage', 'bbs-last-result', state.task_id);
-    const titles = state.operation === 'export'
+    const titles = state.operation === 'export'||state.content_kind==='digest_refresh'
         ? {done: '離線內容重整完成', failed: '離線內容重整失敗'}
         : {done: '下載完成', stopped: '下載已中止', disconnected: '連線中斷',
             rate_limited: '站方限速',
             pending: '有項目待處理', failed: '下載失敗'};
     const summary = [];
     if (state.batch_total) summary.push(`網站掃描 ${state.scanned}／${state.batch_total}`);
-    if (state.updated) summary.push(`已更新 ${state.updated} 篇`);
+    if (state.updated) summary.push(`已更新 ${state.updated} ${state.operation==='digest'?'項':'篇'}`);
     if (state.reused_local) summary.push(`沿用本機 ${state.reused_local} 篇`);
     if (state.diagnostic_saved) summary.push(`診斷另存 ${state.diagnostic_saved} 筆（正文未更新）`);
     if (state.ansi_review) summary.push(`配色／接合待核對 ${state.ansi_review} 篇`);
     if (state.unresolved) summary.push(`待查 ${state.unresolved} 筆`);
-    if (state.unavailable) summary.push(`刪除、鎖定或無正文 ${state.unavailable} 筆`);
-    if (state.index_path) summary.push(`離線 HTML ${state.exported} 篇`);
-    noticeQueue.push({title: titles[state.result] || '備份狀態更新',
+    if (state.unavailable) summary.push(state.operation==='digest'?`無權限跳過 ${state.unavailable} 項`:`刪除、鎖定或無正文 ${state.unavailable} 筆`);
+    if (state.index_path) summary.push(state.operation==='digest'?`離線精華區項目共 ${state.digest_offline_items||0} 項`:`離線看板文章 HTML 共 ${state.exported} 篇`);
+    noticeQueue.push({title: (state.operation==='digest'?'精華區 · ':state.operation==='download'?'看板文章 · ':'')+(titles[state.result] || '備份狀態更新'),
         message: [state.message, summary.join(' · ')].filter(Boolean).join('\n'), id: state.task_id});
     showQueuedNotice();
 }
@@ -419,10 +451,14 @@ window.addEventListener('focus', updateDesktopToggle);
 updateDesktopToggle();
 
 document.getElementById('shutdown-app').onclick = async () => {
-    const response = await fetch('/shutdown', {method:'POST', headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:'{}'});
-    if (!response.ok) { alert('請先停止任務並等候離線頁面建立完成，再結束程式。'); return; }
-    document.getElementById('shutdown-app').disabled = true;
-    document.getElementById('shutdown-app').textContent = '程式已結束，可關閉網頁';
+    const button=document.getElementById('shutdown-app');button.disabled=true;
+    try{
+        const response=await fetch('/shutdown',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:'{}'});
+        if(!response.ok){button.disabled=false;showNotice('目前無法結束','請先停止任務並等候離線頁面建立完成。');return;}
+        button.textContent='程式已結束，可關閉網頁';
+    }catch{
+        button.disabled=false;button.textContent='重試結束程式';showNotice('無法確認程式狀態','背景服務可能已結束或連線中斷；請確認啟動視窗。');
+    }
 };
 
 function boardUpdateOptions() {
@@ -769,6 +805,7 @@ repairConfirm.onclick = () => runRepair(async () => {
 
 form.addEventListener('submit', event => {
     event.preventDefault();
+    if(document.getElementById('content-kind').value==='digest'){launchDigest('download');return;}
     updateFormSummary();
     if (!form.reportValidity()) return;
     const data = Object.fromEntries(new FormData(form));
@@ -811,7 +848,7 @@ form.elements.test_aid.addEventListener('keydown', event => {
 exportButton.onclick = () => {
     const {folder, site, board} = form.elements;
     if (folder.reportValidity() && board.reportValidity()) {
-        send('/export', {folder: rootFolder(folder.value), site: site.value, board: board.value});
+        send('/export', {folder: rootFolder(folder.value), site: site.value, board: board.value, content_kind:contentKind.value});
     }
 };
 stop.onclick = () => send('/stop', {});
@@ -834,18 +871,21 @@ async function refresh() {
             showNotice(state.wait_kind === 'rate_limit' ? '站方限速' : '看板暫時關閉', state.message, waitId);
         }
     }
-    if (finished) checkPending();
+    if (finished) {checkPending();if(state.operation==='digest')loadDigestTree();}
+    if(contentKind.value==='digest'&&document.getElementById('digest-update').checked){form.elements.backup_mode.value='recheck';form.elements.backup_mode.disabled=true;}
+    if(state.operation==='digest' && state.digest_progress){const d=state.digest_progress;setText('digest-summary',`目前：${d.current||'根目錄'} · 發現 ${d.discovered||0} 項（含 ${d.directories||0} 個資料夾） · 已保存正文 ${d.saved||0} 篇 · 無權限 ${d.restricted||0} 項 · 下載待查 ${d.failed||0} 篇`);}
     queueIssueNotices(state);
     showResult(state);
     updateDownloadButtons();
     stop.disabled = !running || state.phase === 'export' || state.operation === 'export';
-    const downloadResult = state.operation === 'download' ? state.result : null;
+    const downloadResult = ['download','digest'].includes(state.operation) ? state.result : null;
     stop.dataset.result = downloadResult || '';
     setText(stop, {done: '完成', stopped: '中止', disconnected: '連線中斷',
         failed: '失敗', pending: '待續傳', rate_limited: '站方限速'}[downloadResult] || '停止');
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && selection.containsNode(status.closest('section'), true)) return;
-    setText(status, state.message);
+    const dp=state.operation==='digest'?state.digest_progress:null;
+    setText(status,state.message+(dp?`\n目前 ${dp.current||'根目錄'} · 已發現 ${dp.discovered||0} 項 · 已保存 ${dp.saved||0} 篇 · 無權限 ${dp.restricted||0} 項 · 待查 ${dp.failed||0} 篇`:''));
     progress.hidden = !state.batch_total;
     let scan = '—';
     let range = '';
@@ -863,9 +903,10 @@ async function refresh() {
     setText('scan-count', scan);
     setText('range-count', [range, state.reused_local ? `沿用本機 ${state.reused_local} 篇` : ''].filter(Boolean).join(' · '));
     setText('local-count', state.local_count ?? '—');
-    setText('unchanged-count', state.skipped ?? 0);
+    if(state.operation==='digest')setText('scan-count',`${state.scanned||0} 項`);
+    setText('unchanged-count', state.operation==='digest'?(state.skipped??0):(state.skipped??0));
     setText('updated-count', state.updated ?? 0);
-    setText('color-count', state.ansi_review ?? 0);
+    setText('color-count', state.unresolved ?? 0);
     const versionWarning = document.getElementById('version-warning');
     versionWarning.hidden = !state.version || !state.source_version || state.version === state.source_version;
     versionWarning.textContent = `背景版本 ${state.version}，磁碟版本 ${state.source_version}。請在任務完成後結束舊程式，再開啟新版。`;
@@ -906,7 +947,7 @@ async function refresh() {
     exportProgress.max = state.export_total || 1;
     exportProgress.value = state.exported || 0;
     setText('export-count', state.index_path
-        ? `離線 HTML 共 ${state.exported} 篇 · 本次寫入 ${state.html_written ?? state.exported} 篇`
+        ? (state.operation==='digest'?`離線精華區項目共 ${state.digest_offline_items||0} 項`:`離線看板文章 HTML 共 ${state.exported} 篇 · 本次寫入 ${state.html_written ?? state.exported} 篇`)
         : state.phase === 'export' || state.export_total
             ? `已處理 ${state.exported}／${state.export_total} 篇 HTML`
             : '等待下載結束');
@@ -923,6 +964,131 @@ async function refresh() {
     setText('timing', timing);
     setText('log-path', state.log_path ? `診斷紀錄：${state.log_path}` : '');
 }
+
+const contentKind=document.getElementById('content-kind');
+const digestControls=document.getElementById('digest-controls');
+function showContentKind(){
+    const digest=contentKind.value==='digest';
+    digestControls.hidden=!digest;
+    exportButton.closest('.download-action').querySelector('p').textContent=digest?'用本機精華區資料重建離線頁面，無須登入。':'用本機資料重建全部 HTML，無須登入。';
+    document.getElementById('digest-path-label').hidden=!digest;
+    document.getElementById('digest-action').hidden=!digest;
+    document.querySelector('.scan-fields').hidden=digest;
+    document.querySelector('.board-updates').hidden=digest;
+    document.getElementById('test-area').hidden=digest;
+    document.getElementById('run').closest('.download-action').hidden=digest;
+    document.getElementById('resume').closest('.download-action').hidden=digest;
+    form.elements.start.required=!digest;form.elements.count.required=!digest;
+    if(digest)loadDigestTree();
+    updateDigestConditions();
+    updateDownloadButtons();
+}
+contentKind.addEventListener('change',showContentKind);
+function digestConfig(){return {site:form.elements.site.value,board:form.elements.board.value,folder:rootFolder(form.elements.folder.value)};}
+let currentDigestNodes=[];
+let digestExcludedPaths=new Set(),digestPreviousMode=null;
+function digestExcludeKey(){return 'bbs-digest-excludes:'+JSON.stringify([digestConfig(),document.getElementById('digest-paths').value.trim()]);}
+function saveDigestExcludes(){setSetting('localStorage',digestExcludeKey(),JSON.stringify(Array.from(digestExcludedPaths)));}
+function loadDigestExcludes(){try{digestExcludedPaths=new Set(JSON.parse(getSetting('localStorage',digestExcludeKey())||'[]'));}catch{digestExcludedPaths=new Set();}}
+const withinDigest=(path,parent)=>path===parent||path.startsWith(parent+'-');
+function renderDigestTree(nodes){
+    currentDigestNodes=nodes;
+    const tree=document.getElementById('digest-tree');tree.replaceChildren();
+    if(!nodes.length){tree.textContent='尚未取得精華區目錄。請登入並更新目錄。';return;}
+    const children=new Map();
+    for(const n of nodes){if(!children.has(n.parent))children.set(n.parent,[]);children.get(n.parent).push(n);}
+    const selected=new Set(document.getElementById('digest-paths').value.split(/[,，]/).map(x=>x.trim()).filter(Boolean));
+    const all=document.getElementById('digest-all').checked,updating=document.getElementById('digest-update').checked;
+    const filtering=selected.size>0&&!all&&!updating;
+    const relevant=n=>!filtering||Array.from(selected).some(p=>n.path===p||n.path.startsWith(p+'-')||p.startsWith(n.path+'-'));
+    function branch(parent,container){
+        const nodesHere=children.get(parent)||[];
+        const hiddenNodes=nodesHere.filter(n=>!relevant(n));
+        const others=document.createElement('details');others.className='digest-other-items';others.style.marginLeft=parent?'16px':'0';
+        const caption=document.createElement('summary');caption.textContent=`其餘項目（${hiddenNodes.length}）`;others.append(caption);
+        for(const n of nodesHere){
+            const row=document.createElement('div');row.style.marginLeft=parent?'16px':'0';
+            const line=document.createElement(n.kind==='directory'?'details':'div');
+            if(n.kind==='directory')line.open=Array.from(selected).some(p=>p===n.path||p.startsWith(n.path+'-'));
+            const label=document.createElement(n.kind==='directory'?'summary':'span');
+            label.className='digest-line';
+            const box=document.createElement('input');box.type='checkbox';box.dataset.digestPath=n.path;box.checked=all||!updating&&Array.from(selected).some(p=>n.path===p||n.path.startsWith(p+'-'));box.indeterminate=box.checked?Array.from(digestExcludedPaths).some(p=>p.startsWith(n.path+'-')):!updating&&Array.from(selected).some(p=>p.startsWith(n.path+'-'));box.checked=box.checked&&!Array.from(digestExcludedPaths).some(p=>withinDigest(n.path,p));box.disabled=document.getElementById('digest-all').checked||document.getElementById('digest-update').checked;box.setAttribute('aria-label','選取 '+n.path+' '+n.title);
+            box.addEventListener('click',e=>e.stopPropagation());
+            box.addEventListener('change',()=>{
+                let paths=Array.from(selected);
+                if(box.checked){
+                    const covering=Array.from(digestExcludedPaths).find(p=>withinDigest(n.path,p));
+                    digestExcludedPaths=new Set(Array.from(digestExcludedPaths).filter(p=>!withinDigest(p,n.path)));
+                    if(covering&&covering!==n.path){
+                        digestExcludedPaths.delete(covering);
+                        // Split an excluded ancestor into sibling branches along the reselected path.
+                        let parent=covering;
+                        while(parent!==n.path){
+                            const next=n.path.split('-').slice(0,parent.split('-').length+1).join('-');
+                            for(const child of children.get(parent)||[])if(child.path!==next)digestExcludedPaths.add(child.path);
+                            parent=next;
+                        }
+                    }
+                    if(!paths.some(p=>withinDigest(n.path,p)))paths.push(n.path);
+                }else{
+                    paths=paths.filter(p=>!withinDigest(p,n.path));
+                    digestExcludedPaths=new Set(Array.from(digestExcludedPaths).filter(p=>!withinDigest(p,n.path)));
+                    if(paths.some(p=>withinDigest(n.path,p)))digestExcludedPaths.add(n.path);
+                }
+                document.getElementById('digest-paths').value=paths.join(',');saveDigestExcludes();renderDigestTree(nodes);updateDigestConditions();
+            });
+            const text=document.createElement('span');text.textContent=n.path+' '+(n.kind==='directory'?'◆ ':n.kind==='index'?'◎ ':'◇ ')+n.title;
+            label.append(box,text);
+            const hint=document.createElement('small');hint.style.marginLeft='8px';
+            hint.textContent=(n.marker==='X'?'〔僅版主〕':n.marker===')'?'〔版主／看板成員〕':'')+({saved:'已保存',listed:'目錄已核對',restricted:'目前帳號無權限',failed:'下載待查',discovered:'尚未下載'}[n.status]||n.status);
+            hint.title=n.reason||'';text.append(hint);line.append(label);row.append(line);(relevant(n)?container:others).append(row);
+            if(n.kind==='directory')branch(n.path,line);
+        }
+        if(hiddenNodes.length)container.append(others);
+    }
+    branch('',tree);
+    setText('digest-summary',`目前：根目錄 · 發現 ${nodes.length} 項（含 ${nodes.filter(n=>n.kind==='directory').length} 個資料夾） · 已保存正文 ${nodes.filter(n=>n.status==='saved').length} 篇 · 無權限 ${nodes.filter(n=>n.status==='restricted').length} 項 · 下載待查 ${nodes.filter(n=>n.status==='failed').length} 篇`);
+}
+let digestTreeRequest=0;
+async function loadDigestTree(){
+    const ticket=++digestTreeRequest;const data=digestConfig();
+    if(!data.board || !data.folder || data.site==='CCNS')return;
+    try{
+        const response=await fetch('/digest/tree',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:JSON.stringify(data)});
+        const payload=await response.json();if(!response.ok)throw Error(payload.error||'無法取得本機目錄');
+        if(ticket===digestTreeRequest){loadDigestExcludes();renderDigestTree(payload.nodes);}
+    }catch(error){setText('digest-summary',error.message);}
+}
+async function launchDigest(action){
+    for(const name of ['board','folder','user','password'])if(!form.elements[name].reportValidity())return;
+    const all=document.getElementById('digest-all').checked;
+    const update=document.getElementById('digest-update').checked;
+    if(update&&!all)action='scan';
+    const paths=action==='root'||all||update?'':document.getElementById('digest-paths').value.trim();
+    if(action==='download' && !all && !paths && document.getElementById('digest-update').checked)action='scan';
+    if(action==='download' && !all && !paths){showNotice('請指定下載範圍','請填寫或勾選數字路徑，例如 2-6；要備份全部時，請明確勾選「全部下載」。');return;}
+    if(paths && !paths.split(/[,，]/).every(p=>/^[1-9][0-9]*(?:-[1-9][0-9]*){0,31}$/.test(p.trim()))){showNotice('數字路徑格式不符','例如 2-6,2-2；全部精華區請留空。');return;}
+    const data={...digestConfig(),action,paths,excluded_paths:all||update?'':Array.from(digestExcludedPaths).join(','),all:all?'on':'',user:form.elements.user.value,password:form.elements.password.value,backup_mode:update?'recheck':form.elements.backup_mode.value,update_directory:document.getElementById('digest-update').checked?'on':''};
+    form.elements.password.value='';saveForm();await send('/digest/start',data);
+}
+function updateDigestConditions(){
+    const all=document.getElementById('digest-all').checked,update=document.getElementById('digest-update').checked;
+    const input=document.getElementById('digest-paths');input.disabled=all||update;
+    const mode=form.elements.backup_mode;
+    if(update&&contentKind.value==='digest'){
+        if(digestPreviousMode===null)digestPreviousMode=mode.value;
+        mode.value='recheck';mode.disabled=true;
+    }else if(digestPreviousMode!==null){mode.value=digestPreviousMode;mode.disabled=running;digestPreviousMode=null;}
+    const excludes=(!all&&!update&&digestExcludedPaths.size)?' · 排除 '+Array.from(digestExcludedPaths).join(',')+'（含所有子層）':'';
+    const selection=all?'全部可存取精華區':update?'全區目錄更新（不下載一般正文）':(input.value.trim()||'尚未指定數字路徑')+'（含所有子層）';
+    setText('digest-conditions',`${selection}${excludes} · ${backupLabel(form.elements.backup_mode.value)} · ${rootFolder(form.elements.folder.value)}\\${form.elements.site.value}_${form.elements.board.value}`);
+}
+for(const id of ['digest-all','digest-update'])document.getElementById(id).addEventListener('change',()=>{updateDigestConditions();renderDigestTree(currentDigestNodes);});
+document.getElementById('digest-paths').addEventListener('input',()=>{loadDigestExcludes();updateDigestConditions();renderDigestTree(currentDigestNodes);});
+for(const name of ['site','board','folder','backup_mode'])form.elements[name].addEventListener('change',updateDigestConditions);
+document.getElementById('digest-download').onclick=()=>launchDigest('download');
+for(const name of ['site','board','folder'])form.elements[name].addEventListener('change',()=>{if(contentKind.value==='digest')loadDigestTree();});
+
 async function pollStatus() {
     try {
         await refresh();

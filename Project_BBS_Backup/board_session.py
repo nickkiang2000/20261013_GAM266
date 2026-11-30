@@ -174,7 +174,7 @@ def detect_rate_limit(screen, now=None):
 class BoardSession:
     """One entry into the board, then read only from verified list/article states."""
 
-    def __init__(self, api):
+    def __init__(self, api, *, persistent_terminal=False):
         self.api = api
         self.connect_core = api.connect_core
         self.board = None
@@ -202,6 +202,26 @@ class BoardSession:
         self._screen_raw={}
         self.stream=getattr(self.connect_core,'_stream_screen',None)
         if callable(self.stream):self.connect_core._stream_screen=self._observe_stream
+        self.terminal_state=None
+        self._terminal_screen_active=False
+        self._terminal_recv=None
+        if persistent_terminal:
+            from terminal_state import TerminalState
+            self.terminal_state=TerminalState(self.connect_core.config.screen_height)
+            recv=getattr(self.connect_core,'_recv',None)
+            if callable(recv):
+                self._terminal_recv=recv
+                self.connect_core._recv=self._receive_terminal
+
+    def activate_terminal_state(self):
+        # Login keeps the established SDK matching rules. Its incoming bytes
+        # were observed passively so navigation starts with actual prior cells.
+        if self.terminal_state is not None:self._terminal_screen_active=True
+
+    async def _receive_terminal(self):
+        chunk=await self._terminal_recv()
+        self.terminal_state.feed_all(chunk)
+        return chunk
 
     @property
     def cursor(self):
@@ -211,6 +231,14 @@ class BoardSession:
         self._screen_frames.setdefault(encoding,ArticleFrame()).feed(chunk)
         raw=self._screen_raw.setdefault(encoding,bytearray())
         if len(raw)+len(chunk)<=512_000:raw.extend(chunk)
+        if self.terminal_state is not None:
+            if self.connect_core.config.screen_height!=self.terminal_state.height:
+                raise BoardNavigationError('持續終端模式不允許未核對的尺寸變更')
+            if self._terminal_recv is None:self.terminal_state.feed_one(encoding,chunk)
+            if not self._terminal_screen_active:return self.stream(encoding,chunk)
+            parser=self.terminal_state.parser(encoding)
+            self.connect_core._stream_parsers[encoding]=parser
+            return parser.screen
         return self.stream(encoding,chunk)
 
     def _list_screen_ready(self, board, screen):

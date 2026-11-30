@@ -24,7 +24,7 @@ from local_state import LOG_DIRECTORY, private_directory, JobLog, load_preferenc
 from manual_archive import check_ansi_target, prepare_ansi_article, store_ansi_article
 
 ROOT = Path(__file__).resolve().parent
-APP_VERSION = 'v2.29.8'
+APP_VERSION = 'v3.0.12'
 LOCAL_PORT = 18761
 TOKEN = secrets.token_urlsafe(32)
 REPAIR_KEY = secrets.token_bytes(32)
@@ -520,23 +520,38 @@ def publish_archive(db, folder, job=None, *, force=False):
     return count
 
 
-def export_existing(folder):
+def export_existing(folder, content_kind="articles", site=None, board=None):
     job = None
     result = 'failed'
     try:
         STATE['folder'] = str(folder)
+        STATE['content_kind']='digest_refresh' if content_kind=='digest' else 'articles'
         if not (folder / 'articles.sqlite3').is_file():
             STATE['message'] = '找不到 articles.sqlite3，請選擇先前的備份資料夾。'
             return
         job = JobLog()
         STATE['log_path'] = str(job.path)
-        job.event('start', version=APP_VERSION, operation='refresh_offline')
+        STATE['content_kind']='digest_refresh' if content_kind=='digest' else 'articles'
+        job.event('start', version=APP_VERSION, operation='refresh_offline', content_kind=content_kind, site=site, board=board)
         with closing(database(folder)) as db:
             STATE['local_count'] = db.execute('SELECT count(*) FROM articles').fetchone()[0]
-            count = publish_archive(db, folder, job=job, force=True)
+            if content_kind=='digest':
+                import digest_archive,archive
+                STATE['phase']='export'
+                stats={}
+                count=archive.export_html(db,folder,index_only=True,force=True,stats=stats)
+                STATE['digest_offline_items']=digest_archive.offline_items(db,site,board)
+                nodes=digest_archive.entries(db,site,board)
+                STATE['local_count']=len(nodes)
+                STATE['digest_progress']=dict(current='',discovered=len(nodes),directories=sum(n['kind']=='directory' for n in nodes),saved=sum(n['status']=='saved' for n in nodes),restricted=sum(n['status']=='restricted' for n in nodes),failed=sum(n['status']=='failed' for n in nodes))
+                STATE['html_written']=stats.get('written',0)
+                STATE['exported']=count
+                token=secrets.token_urlsafe(24);READERS[token]=folder.resolve()
+                STATE.update(index_path=str(folder/'index.html'),index_url=f'/reader/{token}/index.html')
+            else:count = publish_archive(db, folder, job=job, force=True)
         STATE['message'] = '離線內容重整完成。'
         result = 'done'
-        job.event('finish', exported=count, html_written=STATE['html_written'])
+        job.event('finish', exported=count, html_written=STATE['html_written'], content_kind=content_kind, digest_offline_items=STATE.get('digest_offline_items') if content_kind=='digest' else None)
     except Exception as exc:
         STATE['message'] = str(exc) if isinstance(exc,ArchiveBusyError) else f'離線內容重整失敗：{type(exc).__name__}'
         if job:
@@ -1446,7 +1461,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/preferences':
             return self.reply(200,json.dumps(load_preferences(),ensure_ascii=False))
         reader = re.fullmatch(
-            r'/reader/([A-Za-z0-9_-]+)/(index\.html|ReadMe\.html|help\.html|search-data\.js|articles/[0-9a-f]{64}\.html)',
+            r'/reader/([A-Za-z0-9_-]+)/(index\.html|ReadMe\.html|help\.html|search-data\.js|(?:articles|digest)/[0-9a-f]{64}\.html)',
             self.path)
         if reader and reader[1] in READERS:
             folder = READERS[reader[1]]
@@ -1466,6 +1481,9 @@ class Handler(BaseHTTPRequestHandler):
             data=json.loads(self.rfile.read(size) or b'{}')
             if not isinstance(data, dict):
                 raise ValueError()
+            if self.path in ('/digest/start','/digest/tree'):
+                import digest_jobs,sys
+                return digest_jobs.handle(sys.modules[__name__],self,data)
             if self.path == '/preferences':
                 save_preferences(data)
                 return self.reply(200,'{}')
@@ -1562,7 +1580,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError()
                 target, args = work, (data,)
             else:
-                target, args = export_existing, (folder,)
+                target, args = export_existing, (folder, 'digest' if data.get('content_kind')=='digest' else 'articles', site, board)
             with LOCK:
                 if STATE['running']: return self.reply(409,'{}')
                 if self.path == '/start':
@@ -1581,7 +1599,8 @@ class Handler(BaseHTTPRequestHandler):
                              unavailable=0, kept_previous=0, entrance_status=None, board_info_error=None,board_info_scanned=0,board_info_total=0,board_info_updated=None,board_info_matched=None,board_info_blank=None,board_info_unmatched=None,board_info_missing=None, sticky_saved=0, reused_local=0, html_written=0,
                              result=None, wait_kind=None, wait_until=None,
                              manual_replaced=0, facsimile_saved=0, diagnostic_saved=0, task_id=secrets.token_urlsafe(12),
-                             operation=('test' if mode == 'test' else 'download') if self.path == '/start' else 'export')
+                             content_kind=None,digest_progress={},digest_offline_items=0,
+                             operation=('test' if mode == 'test' else 'download') if self.path == '/start' else ('digest' if data.get('content_kind')=='digest' else 'export'))
                 STOP.clear()
                 threading.Thread(target=target,args=args,daemon=True).start()
             self.reply(200,json.dumps({'folder': str(folder)}))

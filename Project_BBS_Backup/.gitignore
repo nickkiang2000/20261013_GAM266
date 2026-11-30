@@ -80,3 +80,12 @@ __pycache__/
 !/tests/test_archive_maintenance.py
 !/tests/test_sync_recovery.py
 !/tests/test_board_entrance.py
+
+!/digest_archive.py
+!/digest_session.py
+!/digest_jobs.py
+!/tests/test_digest.py
+
+!/terminal_state.py
+
+!/tests/test_terminal_state.py

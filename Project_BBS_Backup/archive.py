@@ -14,6 +14,7 @@ from issue_records import report as issue_report
 import issue_records
 import board_metadata
 from screen_backup import entrance_html
+from digest_archive import render_digest,export_digest,digest_panels,anchor as digest_anchor
 from article_metadata import list_cells, posting_date
 from pathlib import Path
 
@@ -66,26 +67,41 @@ const boards = Array.from(document.querySelectorAll('.board'), section => ({
 }));
 let activeBoard = null;
 const viewSwitch = document.getElementById('view-switch');
-const viewNames = {entrance: '進版畫面', list: '看板列表', digest: '精華區'};
+const viewNames = {entrance: '進版畫面', list: '看板列表', digest: '精華區', 'digest-download':'精華區下載檢視'};
+const downloadViewToggle=document.getElementById('digest-review-toggle');
+try{downloadViewToggle.checked=localStorage.getItem('bbs-digest-download-view')==='on';}catch{}
+function availableViews(board){return board.views.filter(v=>v.dataset.archiveView!=='digest-download'||downloadViewToggle.checked);}
+downloadViewToggle.addEventListener('change',()=>{
+    try{localStorage.setItem('bbs-digest-download-view',downloadViewToggle.checked?'on':'off');}catch{}
+    if(activeBoard)showArchiveView(activeBoard,activeBoard.view==='digest-download'&&!downloadViewToggle.checked?'digest':activeBoard.view);
+});
 function showArchiveView(board, name) {
-    if (!board.views.some(view => view.dataset.archiveView === name)) name = 'list';
+    if (!availableViews(board).some(view => view.dataset.archiveView === name)) name = name==='digest-download'?'digest':'list';
     const leavingEntry = board.section.contains(document.activeElement) && name !== 'list';
     board.view = name;
+    if(name!=='digest')document.getElementById('board-title').textContent=board.title;
     for (const panel of board.views) panel.hidden = panel.dataset.archiveView !== name;
     viewSwitch.textContent = viewNames[name] + ' ▸';
-    const next = board.views[(board.views.findIndex(view => view.dataset.archiveView === name) + 1) % board.views.length];
+    const visibleViews=availableViews(board);
+    const next = visibleViews[(visibleViews.findIndex(view => view.dataset.archiveView === name) + 1) % visibleViews.length];
     viewSwitch.setAttribute('aria-label', '目前：' + viewNames[name] + '；切換至' + viewNames[next.dataset.archiveView]);
     viewSwitch.title = '按一下或按空白鍵切換至' + viewNames[next.dataset.archiveView];
-    if (leavingEntry) viewSwitch.focus({preventScroll: true});
+    if(name==='digest')requestAnimationFrame(()=>board.digestRestore?.());
+    if (leavingEntry && name!=='digest') viewSwitch.focus({preventScroll: true});
     requestAnimationFrame(fitVisibleLists);
 }
 function cycleArchiveView() {
     if (!activeBoard) return;
-    const next = (activeBoard.views.findIndex(view => view.dataset.archiveView === activeBoard.view) + 1) % activeBoard.views.length;
-    showArchiveView(activeBoard, activeBoard.views[next].dataset.archiveView);
+    const views=availableViews(activeBoard);
+    const next = (views.findIndex(view => view.dataset.archiveView === activeBoard.view) + 1) % views.length;
+    showArchiveView(activeBoard, views[next].dataset.archiveView);
     window.scrollTo(0, 0);
 }
 viewSwitch.addEventListener('click', cycleArchiveView);
+function preferredView(board){
+    if(downloadViewToggle.checked&&board.views.some(v=>v.dataset.archiveView==='digest-download'))return 'digest-download';
+    return board.views.some(v=>v.dataset.archiveView==='entrance')?'entrance':'list';
+}
 
 function highlightSubject(board, entry) {
     for (const section of boards) for (const row of section.entries) {
@@ -120,6 +136,7 @@ function fitListRows(board) {
 }
 
 function fitVisibleLists() {
+    const head=document.querySelector('.index-top');if(head)document.body.style.setProperty('--index-head-height',head.getBoundingClientRect().height+'px');
     for (const board of boards) fitListRows(board);
 }
 
@@ -161,6 +178,7 @@ function turnPage(board, step) {
 }
 
 for (const board of boards) {
+    if(!board.entries.length)continue;
     board.entries.forEach((entry, index) => {
         if (!entry.dataset.subject) {
             const original = board.entries.find(row => row.dataset.subject && row.getAttribute('href')?.split('#')[0] === entry.getAttribute('href')?.split('#')[0]);
@@ -181,6 +199,8 @@ for (const board of boards) {
 
 function restoreSelection() {
     const returning = document.getElementById(location.hash.slice(1).split('/')[0]);
+    const digestBoard=boards.find(b=>b.section.querySelector('[data-archive-view="digest"]')===returning);
+    if(digestBoard){activeBoard=digestBoard;document.getElementById('active-board').textContent=digestBoard.name;showArchiveView(digestBoard,'digest');return;}
     const board = boards.find(candidate => candidate.entries.includes(returning));
     if (board) {
         select(board, board.entries.indexOf(returning));
@@ -194,10 +214,62 @@ function restoreSelection() {
             document.getElementById('active-board').textContent=first.name;
             document.getElementById('board-title').textContent=first.title;
         }
-        if (!location.hash) showArchiveView(first, first.views[0].dataset.archiveView);
+        if (!location.hash) showArchiveView(first, preferredView(first));
         else showArchiveView(first, 'list');
     }
 }
+
+for(const board of boards){
+    const browser=board.section.querySelector('.digest-browser');if(!browser)continue;
+    const pages=Array.from(browser.querySelectorAll('[data-digest-parent]'));
+    const key='bbs-digest-position:'+board.name;
+    let position={folder:'',path:'',page:0};
+    try{Object.assign(position,JSON.parse(sessionStorage.getItem(key)||'{}'));}catch{}
+    function persist(){try{sessionStorage.setItem(key,JSON.stringify(position));}catch{}}
+    function items(){const page=pages.find(p=>!p.hidden);return Array.from(page?.querySelectorAll('.digest-entry')||[]);}
+    function focusCurrent(){
+        const list=items();const item=list.find(e=>e.dataset.digestPath===position.path)||list[position.page*20]||list[0];
+        if(item){position.path=item.dataset.digestPath;position.page=Math.floor(list.indexOf(item)/20);paint();item.focus({preventScroll:true});persist();}
+    }
+    function paint(){
+        const page=pages.find(p=>!p.hidden);if(!page)return;
+        if(board.view==='digest')document.getElementById('board-title').textContent=position.folder?page.dataset.digestTitle:board.title;
+        const list=items(),total=Math.max(1,Math.ceil(list.length/20));position.page=Math.max(0,Math.min(total-1,position.page));
+        list.forEach((item,i)=>{item.closest('li').hidden=Math.floor(i/20)!==position.page;item.classList.toggle('selected',item.dataset.digestPath===position.path);});
+        page.querySelector('.digest-page-label').textContent=`第 ${position.page+1}／${total} 頁 · 最多 20 項`;
+        page.querySelector('[data-digest-turn="-1"]').disabled=position.page===0;page.querySelector('[data-digest-turn="1"]').disabled=position.page===total-1;
+        browser.style.setProperty('--digest-row-height','22px');
+    }
+    function folder(path,focus=false,selected=''){
+        if(!pages.some(p=>p.dataset.digestParent===path))path='';
+        for(const p of pages)p.hidden=p.dataset.digestParent!==path;
+        if(position.folder!==path){position.page=0;position.path=selected;}
+        position.folder=path;browser.dataset.folder=path;paint();persist();if(focus)focusCurrent();
+    }
+    board.digestRestore=()=>{paint();focusCurrent();};
+    browser.addEventListener('focusin',e=>{const item=e.target.closest('.digest-entry');if(item){position.path=item.dataset.digestPath;persist();paint();}});
+    browser.addEventListener('click',e=>{
+        const item=e.target.closest('.digest-entry');if(item){position.path=item.dataset.digestPath;persist();}
+        const target=e.target.closest('[data-digest-folder]');if(target)folder(target.dataset.digestFolder,true);
+        const turn=e.target.closest('[data-digest-turn]');if(turn){position.page+=Number(turn.dataset.digestTurn);position.path=items()[position.page*20]?.dataset.digestPath||'';paint();focusCurrent();}
+    });
+    board.digestHandle=e=>{
+        if(e.altKey||e.ctrlKey||e.metaKey)return;
+        const list=items();let i=list.findIndex(x=>x.dataset.digestPath===position.path);if(i<0)i=0;
+        if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+            e.preventDefault();i=Math.max(0,Math.min(list.length-1,i+(e.key==='ArrowDown'?1:-1)));position.path=list[i]?.dataset.digestPath||'';focusCurrent();
+        }else if(e.key==='PageDown'||e.key==='PageUp'){
+            e.preventDefault();position.page+=e.key==='PageDown'?1:-1;paint();position.path=list[position.page*20]?.dataset.digestPath||'';focusCurrent();
+        }else if(e.key==='ArrowRight'||e.key==='Enter'){
+            if(list[i]){e.preventDefault();list[i].click();}
+        }else if(e.key==='ArrowLeft'||e.key==='Escape'){
+            e.preventDefault();if(position.folder){const child=position.folder;folder(child.split('-').slice(0,-1).join('-'),true,child);}
+            else if(board.entries.length)select(board,Math.max(0,board.position));else showArchiveView(board,'list');
+        }
+    };
+    folder(position.folder);
+}
+
 restoreSelection();
 window.addEventListener('hashchange', restoreSelection);
 window.addEventListener('pageshow', restoreSelection);
@@ -213,6 +285,13 @@ document.addEventListener('keydown', event => {
         event.isComposing || !activeBoard || document.getElementById('search-dialog').open ||
         event.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
     const board = activeBoard;
+    if(board.view==='entrance'){
+        if(event.key==='Tab')return;
+        event.preventDefault();if(board.entries.length)select(board,Math.max(0,board.position));else showArchiveView(board,'list');return;
+    }
+    if(board.view==='list' && event.key.toLowerCase()==='z'){event.preventDefault();showArchiveView(board,'digest');return;}
+    if(board.view==='list' && event.key.toLowerCase()==='b'){event.preventDefault();showArchiveView(board,'entrance');return;}
+    if(board.view==='digest' && event.key!==' '){board.digestHandle?.(event);return;}
     if (event.key === ' ') {
         event.preventDefault();
         if (!event.repeat) cycleArchiveView();
@@ -531,12 +610,12 @@ body:has(.index-top) { margin: 0; padding: 0 0 var(--index-bottom-safe); backgro
 html:has(.index-top) { background: #000; }
 .index-top { display: flex; justify-content: space-between;
     position: sticky; top: 0; z-index: 20; height: var(--index-head-height); align-items: center;
-    padding: 0 8px; background: #0c0a66; white-space: nowrap; box-sizing: border-box; }
+    padding: 4px 8px; background: #0c0a66; white-space: normal; height:auto; min-height:40px; flex-wrap:wrap; gap:8px; box-sizing: border-box; }
 .index-brand, .index-actions { min-width: 0; }
-.index-brand { display: flex; gap: 8px; align-items: center; max-width: 32%; font: 13px/1.5 system-ui; }
-.index-brand-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.index-brand { display: flex; gap: 8px; align-items: center; flex: 0 1 auto; flex-wrap:wrap; font: 13px/1.5 system-ui; }
+.index-brand-label { flex:0 0 auto; overflow:visible; white-space:normal; overflow-wrap:anywhere; }
 #view-switch { flex: 0 0 auto; font: 12px/1.5 system-ui; padding: 3px 7px; border: 1px solid #7777b8; border-radius: 3px; background: #24216b; color: #fff; cursor: pointer; }
-#view-switch:focus-visible { outline: 2px solid #ff6; outline-offset: 2px; }
+#view-switch:focus-visible:focus-visible { outline: 2px solid #ff6; outline-offset: 2px; }
 [data-archive-view][hidden] { display: none !important; }
 .entrance-view { padding: 12px; }
 .entrance-view .screen-page { margin: 0 auto 12px; width: fit-content; max-width: 100%; }
@@ -544,9 +623,43 @@ html:has(.index-top) { background: #000; }
 .entrance-view .ansi-screen { padding: 0; margin: 0; max-width: 100%; font-size: clamp(8px, calc((100vw - 24px) / 40), 20px); line-height: 1; }
 .entrance-history { margin: 12px auto; max-width: 60rem; }
 .digest-view { padding: 16px; color: #b2bfd0; }
+.digest-view ul { list-style:none; padding-left:1.4em; }
+.digest-view li { margin:6px 0; }
+.digest-view summary { cursor:pointer; }
+.digest-view small { color:#aaa; }
+
+.digest-download-view ul { margin:0; padding-left:24px; }
+.digest-download-view li { margin:0; }
+.digest-download-view details { margin:0; font:inherit; }
+.digest-tree-row { display:flex; gap:8px; padding:1px 0; list-style:none; }
+.digest-tree-row::before { content:''; flex:0 0 18px; width:18px; }
+summary.digest-tree-row::before { content:'▶'; }
+details[open]>summary.digest-tree-row::before { content:'▼'; }
+summary.digest-tree-row::-webkit-details-marker { display:none; }
+.digest-tree-row>span { min-width:0; overflow-wrap:anywhere; }
+.digest-browser { padding:0; }
+.digest-browser ul { padding:0; margin:0; list-style:none; }
+.digest-browser li { margin:0; }
+.digest-folder-page { overflow:visible; }
+.digest-entry { display:grid; width:100%; border:0; border-radius:0; padding:0 10px; min-height:var(--digest-row-height,22px); line-height:var(--digest-row-height,22px); color:#b5ddff; background:transparent; font:inherit; text-align:left; text-decoration:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.digest-entry.selected, .digest-entry:focus { background:#232541; outline:1px solid #ffff88; }
+.digest-entry.unavailable { color:#9da9bb; }
+.review-toggle { font:12px/1.5 system-ui; white-space:nowrap; margin-right:14px; }
+
+.digest-mark, .topic-mark { display:inline-block; font:1.2em/1 "MingLiU","PMingLiU","Microsoft JhengHei",monospace; min-width:1em; text-align:center; vertical-align:-.08em; }
+.digest-path { display:inline-block; min-width:9ch; }
+.digest-pagination { margin:0; align-items:center; gap:4px; }
+.digest-columns, .digest-entry { display:grid; grid-template-columns:9ch 2.3ch minmax(0,1fr) 12ch 10ch; gap:8px; align-items:center; }
+.digest-columns { position:sticky; top:var(--index-head-height); height:30px; background:#b5b5b5; color:#000; padding:0 10px; }
+.digest-column-title { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.digest-column-title button { font:12px/1.3 system-ui; padding:2px 5px; }
+.digest-entry>span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.digest-entry .digest-mark { line-height:1; }
+.digest-path { min-width:0; }
+@media(max-width:650px){.digest-columns,.digest-entry{grid-template-columns:7ch 2ch minmax(0,1fr);gap:5px}.digest-editor,.digest-date,.digest-columns>span:nth-last-child(-n+2){display:none}}
 .digest-view h2 { color: #ffff00; font-size: 18px; }
 .index-actions { text-align: right; font: 11px/1.5 system-ui; }
-#board-title { position: absolute; left: 50%; transform: translateX(-50%); color: #ffff00;
+#board-title { position: static; flex:1; min-width:0; transform:none; color: #ffff00;
     text-align: center; font: 17px/1.3 'MingLiU',serif; max-width: 32%;
     overflow: hidden; text-overflow: ellipsis; }
 #number-jump { position: absolute; top: 100%; left: 8px; background: #0c0a66; z-index: 22; }
@@ -587,7 +700,7 @@ html:has(.index-top) { background: #000; }
 .manual-label { color: #b2bfd0; margin-left: .4em; flex: 0 0 auto; }
 @media (max-width: 740px) { .title-tools > span { display: none; } }
 @media (max-width: 580px) {
-    #board-title, .index-actions { display: none; }
+    #board-title { display: none; }
     .index-brand { max-width: 100%; }
     .board-tools { grid-template-columns: 0 minmax(0,1fr); }
     .entry-columns { visibility: hidden; }
@@ -885,16 +998,28 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
         skipped_count = len(items) - article_count
         board_summaries.append(f'<li>{board_name} · {article_count} 篇正文</li>')
         board_count = f'{article_count} 篇' + (f' · {skipped_count} 筆站上狀態' if skipped_count else '')
+        export_digest(db,folder,site,board)
         entrance=entrance_html(db,site,board,standalone=True)
         entrance_panel=('<div class="entrance-view" data-archive-view="entrance" hidden aria-label="進版畫面">'+entrance+'</div>') if entrance else ''
         sections.append(f'<section class="board" data-site="{escape(site, quote=True)}" data-board="{board_name}" data-title="{escape(metadata.get("title",""), quote=True)}">'
                         + entrance_panel + '<div data-archive-view="list"><div class="board-tools"><div class="entry-columns" aria-hidden="true">'
                         '<span>編號</span><span>推</span><span>日期</span><span>ID</span></div><div class="title-tools"><span>文章標題</span>'
-                        + pagination + '</div></div>' + ''.join(pages) + '</div><div class="digest-view" data-archive-view="digest" hidden aria-label="精華區"><h2>精華區</h2><p>尚未備份精華區。</p></div></section>')
+                        + pagination + '</div></div>' + ''.join(pages) + '</div>'+digest_panels(db,site,board)+'</section>')
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='digest_entries'").fetchone():
+        for site,board in db.execute('SELECT DISTINCT site,board FROM digest_entries'):
+            label=f'{site} / {board}'
+            if label in archive_boards:continue
+            export_digest(db,folder,site,board)
+            archive_boards.append(label)
+            entrance=entrance_html(db,site,board,standalone=True)
+            panels=('<div data-archive-view="entrance" class="entrance-view" hidden>'+entrance+'</div>') if entrance else ''
+            panels+='<div data-archive-view="list"><p>尚未備份一般文章。</p></div>'
+            panels+=digest_panels(db,site,board)
+            sections.append('<section class="board" data-site="'+escape(site,quote=True)+'" data-board="'+escape(label,quote=True)+'">'+panels+'</section>')
     index = (f'<style>{INDEX_STYLE}</style><header class="index-top">'
              '<div class="index-brand"><span class="index-brand-label">BBS時光庫 <span id="active-board"></span></span><button id="view-switch" type="button" aria-label="切換檢視">看板列表 ▸</button></div>'
              '<strong id="board-title" aria-live="polite"></strong><div class="index-actions">'
-             '<a href="ReadMe.html">操作說明與紀錄</a></div>'
+             '<label class="review-toggle"><input id="digest-review-toggle" type="checkbox">精華區下載檢視</label><a href="ReadMe.html">操作說明與紀錄</a></div>'
              '<output id="number-jump" class="meta" aria-live="polite"></output></header>'
              + (''.join(sections) if sections else '<p>尚無文章</p>') + SEARCH_DIALOG)
     archive_name = ('BBS時光庫 ' + '、'.join(archive_boards)) if archive_boards else 'BBS時光庫'
