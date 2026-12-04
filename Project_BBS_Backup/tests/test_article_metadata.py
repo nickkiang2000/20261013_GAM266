@@ -68,4 +68,5 @@ class MetadataTests(unittest.TestCase):
         html=Path('web.html').read_text(encoding='utf-8')
         section=html.split('<div class="form-row backup-fields">',1)[1].split('<div class="download-actions',1)[0]
         self.assertLess(section.index('name="folder"'),section.index('name="backup_mode"'))
-        self.assertLess(section.index('name="backup_mode"'),section.index('name="sync_board_info"'))
+        self.assertNotIn('name="sync_board_info"',section)
+        self.assertIn('僅更新看板資訊',section)

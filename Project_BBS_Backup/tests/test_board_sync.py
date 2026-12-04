@@ -80,7 +80,9 @@ class BoardSyncTests(unittest.TestCase):
             self.assertEqual(board_sync.restore_article_titles(db),1);self.assertEqual(board_sync.restore_article_titles(db),0)
             self.assertEqual(app.stored_article(db,'CCNS','B.A.95','Sample01')['title'],'Re: original')
             self.assertEqual(app.stored_article(db,'CCNS','B.A.95','Sample02')['title'],'original')
-    def test_unified_checkbox_replaces_old_options(self):
+    def test_single_download_menu_replaces_update_checkboxes(self):
         html=Path('web.html').read_text(encoding='utf-8')
-        self.assertIn('name="sync_board_info" checked',html)
+        self.assertNotIn('name="sync_board_info"',html)
+        self.assertNotIn('id="digest-update"',html)
+        self.assertIn('value="metadata"',html)
         for name in ('refresh_title','refresh_pins','capture_entrance'):self.assertNotIn('name="'+name+'"',html)

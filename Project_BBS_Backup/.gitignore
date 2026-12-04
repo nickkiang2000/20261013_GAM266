@@ -89,3 +89,9 @@ __pycache__/
 !/terminal_state.py
 
 !/tests/test_terminal_state.py
+
+!/archive_output.py
+
+!/tests/test_archive_output.py
+!/continuation.py
+!/tests/test_continuation.py

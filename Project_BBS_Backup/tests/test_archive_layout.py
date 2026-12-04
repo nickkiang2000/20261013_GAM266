@@ -30,7 +30,8 @@ class BoardLayoutTests(unittest.TestCase):
         self.assertIn(app.START_INPUT_ERROR,html)
         start=html.index('<div class="form-row backup-fields">');end=html.index('<div class="download-actions',start)
         section=html[start:end]
-        self.assertLess(section.index('name="backup_mode"'),section.index('name="sync_board_info"'))
+        self.assertNotIn('name="sync_board_info"',section)
+        self.assertIn('僅更新看板資訊',section)
         self.assertLess(section.index('name="folder"'),section.index('name="backup_mode"'))
     def test_pins_are_inside_only_latest_page_after_numbered_articles(self):
         class Pages(HTMLParser):

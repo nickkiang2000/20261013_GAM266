@@ -20,8 +20,32 @@ def handle(app,request,data):
         if (folder/'articles.sqlite3').is_file():
             with closing(sqlite3.connect((folder/'articles.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:nodes=store.entries(db,site,board)
         return request.reply(200,json.dumps(dict(nodes=nodes,folder=str(folder)),ensure_ascii=False))
-    paths=store.parse_paths(data.get('paths',''))
-    excluded=store.parse_paths(data.get('excluded_paths',''))
+    if request.path=='/digest/annotate':
+        with app.LOCK:
+            if app.STATE['running']:raise ValueError('請等目前工作完成')
+            if not (folder/'articles.sqlite3').is_file():raise ValueError('找不到本機備份')
+            with closing(sqlite3.connect((folder/'articles.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
+                node=next((n for n in store.entries(db,site,board) if n['path']==data.get('path')),None)
+                if not node or node['kind']!='article' or node['fingerprint']!=data.get('fingerprint') or store.read_started(db,site,board,node):raise ValueError('項目已變更或曾取得正文，不能確認為僅標題')
+            app.STATE.update(running=True,operation='digest',content_kind='digest_refresh',phase='prepare',message='正在以離線內容重整確認僅標題項目…',
+                folder=str(folder),result=None,task_id=secrets.token_urlsafe(12),issues=[],saved=0,updated=0,unresolved=0,unavailable=0,
+                index_path=None,index_url=None,log_path=None,digest_progress={},digest_last_failed_path=None,digest_last_failed_reason=None)
+            app.STOP.clear()
+            threading.Thread(target=app.export_existing,args=(folder,'digest',site,board),kwargs=dict(confirmations=[(node['path'],node['fingerprint'])]),daemon=True).start()
+        return request.reply(202,json.dumps(dict(message='已啟動離線內容重整，完成後自動更新僅標題狀態')))
+    continuation_id=None
+    if data.get('mode') == 'continue':
+        import continuation
+        saved=continuation.pending(folder,site,board,'digest')
+        if not saved or saved['id']!=data.get('continuation_id'):raise ValueError('找不到相符的接續任務，請重新查詢')
+        continuation_id=saved['id']
+        current={k:data[k] for k in ('user','password','folder') if k in data}
+        data={**saved['config'],**current,'action':'download'}
+        data['paths']=','.join(data.get('paths',[]));data['excluded_paths']=','.join(data.get('excluded_paths',[]))
+    if data.get('backup_mode') == 'metadata':
+        data.update(action='scan', paths='', excluded_paths='', all='', update_directory='on', backup_mode='recheck')
+    paths,inline_excluded=store.parse_selection(data.get('paths',''))
+    excluded=store.parse_paths(','.join(inline_excluded+store.parse_paths(data.get('excluded_paths',''))))
     if data.get('update_directory')=='on':
         data['backup_mode']='recheck';paths=[];excluded=[]
         data['action']='download' if data.get('all')=='on' else 'scan'
@@ -35,11 +59,12 @@ def handle(app,request,data):
         if app.STATE['running']:return request.reply(409,json.dumps(dict(error='請等目前工作完成')))
         if app.active_rate_limits(from_disk=True).get(site):return request.reply(429,json.dumps(dict(error='站方限速仍生效，請稍後再試')))
         app.STATE.update(running=True,operation='digest',content_kind='digest',phase='prepare',message='正在啟動精華區備份…',
-            result=None,folder=str(folder),task_id=secrets.token_urlsafe(12),saved=0,skipped=0,reused_local=0,
-            unresolved=0,unavailable=0,scanned=0,batch_total=0,digest_nodes=[],digest_progress={},
+            digest_action=data.get('action'),digest_last_failed_path=None,digest_last_failed_reason=None,result=None,folder=str(folder),task_id=secrets.token_urlsafe(12),saved=0,skipped=0,reused_local=0,
+            unresolved=0,unavailable=0,scanned=0,batch_total=0,digest_nodes=[],digest_revision=0,digest_context=dict(site=site,board=board,folder=data['folder']),digest_progress={},
             index_path=None,index_url=None,elapsed=0,issues=[],log_path=None,updated=0,exported=0,export_total=0,html_written=0,board_info_error=None,entrance_status=None,wait_until=None,wait_kind=None)
+        app.STATE.update(export_stage='prepare',export_stage_started=time.monotonic(),export_timings={},digest_exported=0,digest_export_total=0,portal_warning=None)
         app.STOP.clear()
-        config=dict(data,site=site,board=board,folder=str(folder),paths=paths,excluded_paths=excluded)
+        config=dict(data,site=site,board=board,folder=str(folder),paths=paths,excluded_paths=excluded,continuation_id=continuation_id)
         threading.Thread(target=work,args=(app,config),daemon=True).start()
     return request.reply(200,json.dumps(dict(folder=str(folder))))
 
@@ -49,6 +74,7 @@ def work(app,config):
     from digest_session import collect
     from local_state import JobLog
     import PyPtt
+    cursor=None
     db=api=job=None;started=time.monotonic();result='failed'
     site,board,folder=config['site'],config['board'],Path(config['folder'])
     changed=False;navigation_phase='login';web_units=set()
@@ -56,7 +82,7 @@ def work(app,config):
         if app.STOP.is_set():raise app.DownloadStopped()
     def event(name,**details):
         nonlocal changed,navigation_phase
-        if name in ('digest_directory','digest_root_verified','digest_saved','digest_index_skeleton'):changed=True
+        if name in ('digest_directory','digest_root_verified','digest_saved','digest_empty','digest_index_skeleton'):changed=True
         if name=='digest_navigation':
             navigation_phase=details['phase']
             app.STATE['message']={'enter_board':'正在進入看板並核對列表…','refresh_verified_board_list':'看板列表已辨識，正在完成重繪核對…','enter_digest':'正在按 z 進入精華區…'}.get(navigation_phase,navigation_phase)
@@ -64,43 +90,52 @@ def work(app,config):
         app.STATE['elapsed']=round(time.monotonic()-started)
         path=details.get('path','')
         if name=='digest_open':app.STATE['message']='精華區 '+path+' · '+details.get('title','')
-        elif name=='digest_read':app.STATE['message']='精華區 '+path+' · '+details.get('title','')+'\n第 '+str(details['pass_no'])+'/2 次核對 · '+details['footer']
+        elif name=='digest_read':app.STATE['message']='精華區 '+path+' · '+details.get('title','')+'\n第 '+str(details['pass_no'])+' 次讀取 · '+details['footer']
         elif name=='digest_rest':app.STATE['message']='精華區讀取暫停休息，稍後自動繼續…'
         elif name=='digest_saved':app.STATE['saved']+=1;app.STATE['updated']+=1
         elif name=='digest_index_skeleton':app.STATE['message']='最新索引已建立 '+str(details['count'])+' 項目錄骨架'
+        elif name=='digest_retry':app.STATE['message']='精華區 '+path+' · '+details['reason']
+        elif name=='digest_empty':app.STATE['skipped']+=1
         elif name=='digest_reused':app.STATE['reused_local']+=1;app.STATE['skipped']+=1
-        elif name in ('digest_failed','digest_restricted'):
+        elif name in ('digest_failed','digest_restricted','digest_deferred'):
             if name=='digest_restricted':app.STATE['unavailable']=app.STATE.get('unavailable',0)+1
-            else:app.STATE['unresolved']+=1
+            else:
+                app.STATE['unresolved']+=1;app.STATE['digest_last_failed_path']=path;app.STATE['digest_last_failed_reason']=details.get('reason','')
             app.STATE['issues'].append(dict(index=path,stage='精華區',message=details.get('reason','')))
-        if db and name not in ('digest_diagnostic','digest_read','digest_rest'):
-            nodes=store.entries(db,site,board);app.STATE['digest_nodes']=nodes
+        if db and name in ('digest_directory','digest_root_verified','digest_saved','digest_empty','digest_failed','digest_restricted','digest_index_skeleton','digest_deferred','digest_export','digest_reused'):
+            nodes=store.entries(db,site,board);app.STATE['digest_nodes']=nodes;app.STATE['digest_revision']=app.STATE.get('digest_revision',0)+1
             if name=='digest_directory':
                 app.STATE['updated']+=details.get('changed_folders',0)
                 app.STATE['skipped']+=details.get('unchanged_folders',0)
                 parent='' if path=='根目錄' else path
                 web_units.update(n['path'] for n in nodes if n['parent']==parent)
-            elif name in ('digest_saved','digest_failed','digest_restricted'):web_units.add(path)
+            elif name in ('digest_saved','digest_failed','digest_restricted','digest_empty'):web_units.add(path)
             app.STATE['scanned']=len(web_units)
-            app.STATE['digest_offline_items']=sum(n['kind']=='directory' or n['kind']!='directory' and bool(store.body(db,site,board,n)) for n in nodes)
+            app.STATE['digest_offline_items']=store.offline_items(db,site,board)
             app.STATE['digest_progress']=dict(current=path,discovered=len(nodes),saved=sum(n['status']=='saved' for n in nodes),
                 directories=sum(n['kind']=='directory' for n in nodes),restricted=sum(n['status']=='restricted' for n in nodes),
                 failed=sum(n['status']=='failed' for n in nodes))
     try:
         folder.mkdir(parents=True,exist_ok=True);db=app.database(folder);store.schema(db);db.commit()
-        app.STATE['local_count']=len(store.entries(db,site,board));app.STATE['scanned']=0;app.STATE['digest_offline_items']=store.offline_items(db,site,board)
+        if config['action']=='download':
+            from continuation import Cursor
+            cursor=Cursor(db,site,board,'digest',config,task_id=config.get('continuation_id'))
+        initial_nodes=store.entries(db,site,board);app.STATE.update(digest_nodes=initial_nodes,digest_revision=1)
+        app.STATE['local_count']=len(initial_nodes);app.STATE['scanned']=0;app.STATE['digest_offline_items']=store.offline_items(db,site,board)
         app.STATE.setdefault('skipped',0)
         job=JobLog();app.STATE['log_path']=str(job.path)
-        job.event('start',version=app.APP_VERSION,site=site,board=board,operation='digest',action=config['action'],paths=config['paths'],excluded_paths=config.get('excluded_paths',[]))
+        job.event('start',version=app.APP_VERSION,site=site,board=board,operation='digest',action=config['action'],paths=config['paths'],excluded_paths=config.get('excluded_paths',[]),resumed=bool(config.get('continuation_id')))
         app.STATE['message']='正在登入 '+site+'…'
         api=PyPtt.API(host=getattr(PyPtt.HOST,app.SITES[site]),log_level=PyPtt.LogLevel.SILENT,check_update=False,verify_ssl=True,screen_height=24)
         session=BoardSession(api,persistent_terminal=True);session.check_stop=stop
         api.login(config.pop('user'),config.pop('password'),kick_other_session=False)
         app.STATE['phase']='digest'
-        collect(session,db,site,board,config['paths'],config['action']=='download',stop,event,config.get('backup_mode')=='recheck',root_only=config['action']=='root',update_directory=config.get('update_directory')=='on',excluded_paths=config.get('excluded_paths',[]))
+        collect(session,db,site,board,config['paths'],config['action']=='download',stop,event,config.get('backup_mode')=='recheck',root_only=config['action']=='root',update_directory=config.get('update_directory')=='on',excluded_paths=config.get('excluded_paths',[]),cursor=cursor)
+        if cursor:cursor.finish()
         result='pending' if app.STATE['unresolved'] or app.STATE.get('unavailable') else 'done'
         app.STATE['message']='精華區'+('入口／根目錄核對完成（未讀索引、未進入子目錄、未下載正文）' if config['action']=='root' else '目錄盤點完成（索引正文已備份，其餘正文未下載）' if config['action']=='scan' else '指定範圍備份完成')
         if app.STATE['unresolved'] or app.STATE.get('unavailable'):app.STATE['message']+='；有無權限或下載待查項目，請查看目錄標示。'
+        if config.get('continuation_id'):app.STATE['message']+='；先前已處理的待查項目未重試，可填入待查後登入新下載。'
     except app.DownloadStopped:
         result='stopped';app.STATE['message']='已停止，精華區已確認的目錄及正文進度保留；用相同路徑再次開始即可續傳。'
     except Exception as exc:
@@ -122,11 +157,9 @@ def work(app,config):
                 app.STATE['phase']='export'
                 # The exporter owns the output lock; digest pages and indexes are
                 # written there. Existing ordinary article HTML stays untouched.
-                stats={}
-                count=archive.export_html(db,folder,index_only=True,stats=stats)
-                nodes=store.entries(db,site,board)
-                app.STATE['digest_offline_items']=sum(n['kind']=='directory' or n['kind']!='directory' and bool(store.body(db,site,board,n)) for n in nodes)
-                app.STATE.update(exported=count,html_written=stats.get('written',0))
+                result_stats=store.refresh_offline(db,folder,site,board,progress=app.digest_export_progress)
+                app.STATE.update(result_stats)
+                app.publish_library_portal(folder,job)
                 token=secrets.token_urlsafe(24);app.READERS[token]=folder.resolve()
                 app.STATE.update(index_path=str(folder/'index.html'),index_url=f'/reader/{token}/index.html')
                 event('digest_export')
@@ -135,4 +168,4 @@ def work(app,config):
                 if job:job.error('digest_export',exc)
         if db:db.close()
         app.STATE.update(running=False,phase='done',result=result,elapsed=round(time.monotonic()-started))
-        if job:job.event('finish',result=result,elapsed=app.STATE['elapsed'],digest_progress=app.STATE.get('digest_progress'),saved=app.STATE['saved'],unresolved=app.STATE['unresolved'])
+        if job:job.event('finish',result=result,elapsed=app.STATE['elapsed'],digest_progress=app.STATE.get('digest_progress'),saved=app.STATE['saved'],unresolved=app.STATE['unresolved'],last_failed_path=app.STATE.get('digest_last_failed_path'),last_failed_reason=app.STATE.get('digest_last_failed_reason'))

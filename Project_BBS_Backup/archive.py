@@ -22,6 +22,7 @@ from ansi_style import ANSI_STYLE, METADATA_STYLE, render_metadata, render_run
 
 
 STYLE = '''
+.digest-completion.done{color:#69e58b}.digest-completion.pending{color:#ffe16a}.digest-completion.failed{color:#ff7777}
 body { color-scheme: dark; max-width: 960px; margin: 2rem auto; padding: 0 1rem;
        background: #10151c; color: #e0e7ef; font: 1rem/1.6 system-ui; }
 a { color: #a8d7ff; }
@@ -86,7 +87,7 @@ function showArchiveView(board, name) {
     const next = visibleViews[(visibleViews.findIndex(view => view.dataset.archiveView === name) + 1) % visibleViews.length];
     viewSwitch.setAttribute('aria-label', '目前：' + viewNames[name] + '；切換至' + viewNames[next.dataset.archiveView]);
     viewSwitch.title = '按一下或按空白鍵切換至' + viewNames[next.dataset.archiveView];
-    if(name==='digest')requestAnimationFrame(()=>board.digestRestore?.());
+    if(name==='digest')board.digestRestore?.();
     if (leavingEntry && name!=='digest') viewSwitch.focus({preventScroll: true});
     requestAnimationFrame(fitVisibleLists);
 }
@@ -201,6 +202,8 @@ function restoreSelection() {
     const returning = document.getElementById(location.hash.slice(1).split('/')[0]);
     const digestBoard=boards.find(b=>b.section.querySelector('[data-archive-view="digest"]')===returning);
     if(digestBoard){activeBoard=digestBoard;document.getElementById('active-board').textContent=digestBoard.name;showArchiveView(digestBoard,'digest');return;}
+    const requested=new URLSearchParams(location.search).get('view');
+    if(!location.hash&&boards.length&&['list','digest'].includes(requested)){activeBoard=boards[0];document.getElementById('active-board').textContent=activeBoard.name;showArchiveView(activeBoard,requested);return;}
     const board = boards.find(candidate => candidate.entries.includes(returning));
     if (board) {
         select(board, board.entries.indexOf(returning));
@@ -270,7 +273,9 @@ for(const board of boards){
     folder(position.folder);
 }
 
+document.documentElement.classList.remove('archive-loading');
 restoreSelection();
+
 window.addEventListener('hashchange', restoreSelection);
 window.addEventListener('pageshow', restoreSelection);
 window.addEventListener('resize', fitVisibleLists);
@@ -353,7 +358,7 @@ document.addEventListener('keydown', event => {
 ARTICLE_KEYS = r'''
 // Mark the topic only after the article page has actually opened.
 const topicBack = document.getElementById('back');
-if (topicBack && !topicBack.hash.endsWith('/thread')) topicBack.hash += '/thread';
+if (topicBack && !topicBack.hash.startsWith('#digest-') && !topicBack.hash.endsWith('/thread')) topicBack.hash += '/thread';
 
 if (location.hash === '#sticky') {
     const key = location.pathname.split('/').pop().replace(/\.html$/, '');
@@ -377,7 +382,17 @@ frameButton.addEventListener('click', () => {
 });
 document.addEventListener('keydown', event => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+    if(document.querySelector('dialog[open]') || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)) return;
     const key = event.key;
+    if(['PageDown','PageUp','Home','End',' '].includes(key)){
+        if(key===' '&&event.target.tagName==='BUTTON')return;
+        event.preventDefault();const viewport=articleViewport();
+        if(key==='Home'){viewport.scrollTop=0;return;}
+        if(key==='End'){movedDown=true;viewport.scrollTop=viewport.scrollHeight;return;}
+        const direction=key==='PageUp'||key===' '&&event.shiftKey?-1:1;
+        viewport.scrollTop+=direction*parseFloat(getComputedStyle(articleText).lineHeight)*frameRows;
+        if(direction>0)movedDown=true;return;
+    }
     const shortcut = {h: 'help', H: 'help', '[': 'subject-older', ']': 'subject-newer'}[key];
     if (shortcut) {
         const link = document.getElementById(shortcut);
@@ -390,7 +405,8 @@ document.addEventListener('keydown', event => {
     const mode = {'?': 'all', '/': 'title', a: 'author', '#': 'aid', S: 'subject', '!': 'exclude'}[key];
     if (mode) {
         event.preventDefault();
-        location.href = document.getElementById('back').href.replace(/\/thread$/, '') + '/' + mode + '/thread';
+        if(window.bbsArticleSearch)window.bbsArticleSearch(mode);
+        else location.href = document.getElementById('back').href.replace(/\/thread$/, '') + '/' + mode + '/thread';
         return;
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
@@ -423,10 +439,11 @@ document.addEventListener('keydown', event => {
 '''
 
 
-def page(title, body, script, *, ansi=False, extra_scripts=''):
+def page(title, body, script, *, ansi=False, extra_scripts='', index_boot=False):
+    boot="<script>document.documentElement.classList.add('archive-loading');</script><style>.archive-loading .board,.archive-loading .index-top{visibility:hidden}</style>" if index_boot else ''
     body_class = ' class="ansi-article"' if ansi else ''
     return f'''<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1">{boot}
 <title>{escape(title)}</title><style>{STYLE}</style></head>
 <body{body_class}>{body}{extra_scripts}<script>{script}</script></body></html>'''
 
@@ -649,14 +666,17 @@ summary.digest-tree-row::-webkit-details-marker { display:none; }
 .digest-mark, .topic-mark { display:inline-block; font:1.2em/1 "MingLiU","PMingLiU","Microsoft JhengHei",monospace; min-width:1em; text-align:center; vertical-align:-.08em; }
 .digest-path { display:inline-block; min-width:9ch; }
 .digest-pagination { margin:0; align-items:center; gap:4px; }
-.digest-columns, .digest-entry { display:grid; grid-template-columns:9ch 2.3ch minmax(0,1fr) 12ch 10ch; gap:8px; align-items:center; }
+.digest-columns, .digest-entry { box-sizing:border-box; display:grid; grid-template-columns:var(--digest-path-width,11ch) 2.3ch minmax(0,1fr) 12ch 10ch; gap:8px; align-items:center; }
 .digest-columns { position:sticky; top:var(--index-head-height); height:30px; background:#b5b5b5; color:#000; padding:0 10px; }
 .digest-column-title { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .digest-column-title button { font:12px/1.3 system-ui; padding:2px 5px; }
 .digest-entry>span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.digest-number { display:flex; align-items:center; gap:.5ch; white-space:nowrap; }
+.digest-number .digest-path { overflow:visible; text-overflow:clip; }
+.digest-number .digest-completion { flex:0 0 1ch; }
 .digest-entry .digest-mark { line-height:1; }
 .digest-path { min-width:0; }
-@media(max-width:650px){.digest-columns,.digest-entry{grid-template-columns:7ch 2ch minmax(0,1fr);gap:5px}.digest-editor,.digest-date,.digest-columns>span:nth-last-child(-n+2){display:none}}
+@media(max-width:650px){.digest-columns,.digest-entry{grid-template-columns:var(--digest-path-width,9ch) 2ch minmax(0,1fr);gap:5px}.digest-editor,.digest-date,.digest-columns>span:nth-last-child(-n+2){display:none}}
 .digest-view h2 { color: #ffff00; font-size: 18px; }
 .index-actions { text-align: right; font: 11px/1.5 system-ui; }
 #board-title { position: static; flex:1; min-width:0; transform:none; color: #ffff00;
@@ -776,6 +796,8 @@ def color_article(site, board, title, post, body, nav):
         soft = [i for i, line in enumerate(body.split('\n')) if screens._cell_len(line) > 80 and '^L' not in line]
     if '^L' in body:
         soft = []  # Fixed-position animation source is never reflowed.
+    if post.get('dynamic_fields'):
+        metadata += '<p class="meta">含站方即時時間；保存擷取當時的畫面。</p>'
     if post.get('personalized_capture'):
         metadata += '<p class="meta">含閱讀者替換文字；已辨識的稱呼以〔讀者〕顯示，未宣稱取得作者原始模板。</p>'
     return (f'<style>{COLOR_ARTICLE_STYLE}{METADATA_STYLE}</style>' + header + metadata
@@ -816,12 +838,12 @@ def archive_lock(folder):
             else:fcntl.flock(stream,fcntl.LOCK_UN)
 
 
-def export_html(db, folder, progress=None, *, force=False, stats=None, issue_evidence=None, index_only=False):
+def export_html(db, folder, progress=None, *, force=False, stats=None, issue_evidence=None, index_only=False, digest_progress=None):
     with archive_lock(folder):
-        return _export_html(db,folder,progress,force=force,stats=stats,issue_evidence=issue_evidence,index_only=index_only)
+        return _export_html(db,folder,progress,force=force,stats=stats,issue_evidence=issue_evidence,index_only=index_only,digest_progress=digest_progress)
 
 
-def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_evidence=None, index_only=False):
+def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_evidence=None, index_only=False, digest_progress=None):
     articles = folder / 'articles'
     articles.mkdir(exist_ok=True)
     db.execute('''CREATE TABLE IF NOT EXISTS html_render_cache(
@@ -858,6 +880,11 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
     rendered = 0
     if progress:
         progress(count, total)
+    digest_done=0
+    has_digest=db.execute("SELECT 1 FROM sqlite_master WHERE name='digest_entries'").fetchone()
+    digest_total=db.execute('SELECT count(*) FROM digest_bodies b JOIN digest_entries e ON b.site=e.site AND b.board=e.board AND b.path=e.path AND b.fingerprint=e.fingerprint WHERE e.kind!=?',('directory',)).fetchone()[0] if has_digest else 0
+    def digest_step(done,total):
+        if digest_progress:digest_progress('articles',digest_done+done,digest_total)
     sections = []
     board_summaries = []
     archive_boards = []
@@ -998,7 +1025,7 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
         skipped_count = len(items) - article_count
         board_summaries.append(f'<li>{board_name} · {article_count} 篇正文</li>')
         board_count = f'{article_count} 篇' + (f' · {skipped_count} 筆站上狀態' if skipped_count else '')
-        export_digest(db,folder,site,board)
+        digest_done+=export_digest(db,folder,site,board,progress=digest_step,force=force)
         entrance=entrance_html(db,site,board,standalone=True)
         entrance_panel=('<div class="entrance-view" data-archive-view="entrance" hidden aria-label="進版畫面">'+entrance+'</div>') if entrance else ''
         sections.append(f'<section class="board" data-site="{escape(site, quote=True)}" data-board="{board_name}" data-title="{escape(metadata.get("title",""), quote=True)}">'
@@ -1009,13 +1036,14 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
         for site,board in db.execute('SELECT DISTINCT site,board FROM digest_entries'):
             label=f'{site} / {board}'
             if label in archive_boards:continue
-            export_digest(db,folder,site,board)
+            digest_done+=export_digest(db,folder,site,board,progress=digest_step,force=force)
             archive_boards.append(label)
             entrance=entrance_html(db,site,board,standalone=True)
             panels=('<div data-archive-view="entrance" class="entrance-view" hidden>'+entrance+'</div>') if entrance else ''
             panels+='<div data-archive-view="list"><p>尚未備份一般文章。</p></div>'
             panels+=digest_panels(db,site,board)
             sections.append('<section class="board" data-site="'+escape(site,quote=True)+'" data-board="'+escape(label,quote=True)+'">'+panels+'</section>')
+    if digest_progress:digest_progress('index',digest_done,digest_total)
     index = (f'<style>{INDEX_STYLE}</style><header class="index-top">'
              '<div class="index-brand"><span class="index-brand-label">BBS時光庫 <span id="active-board"></span></span><button id="view-switch" type="button" aria-label="切換檢視">看板列表 ▸</button></div>'
              '<strong id="board-title" aria-live="polite"></strong><div class="index-actions">'
@@ -1036,7 +1064,7 @@ def _export_html(db, folder, progress=None, *, force=False, stats=None, issue_ev
         write_page(folder / 'search-data.js', 'window.bbsSearchData = ' + packed + ';\n', force=force)
         remember('search-data.js', search_digest)
     index_keys = INDEX_KEYS + '\n' + OFFLINE_SEARCH.read_text(encoding='utf-8')
-    write_page(folder / 'index.html', page(archive_name, index, index_keys), force=force)
+    write_page(folder / 'index.html', page(archive_name, index, index_keys,index_boot=True), force=force)
     if cache_updates:
         with db:
             db.executemany('INSERT OR REPLACE INTO html_render_cache VALUES(?,?,?,?)',

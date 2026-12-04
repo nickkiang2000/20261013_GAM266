@@ -52,7 +52,7 @@ class ArchiveInterfaceTests(unittest.TestCase):
             self.assertIn('--entry-columns: 42ch',html);self.assertIn('text-overflow: ellipsis',html)
             self.assertIn('.sticky-star { color: #ffff00; text-align: center; }',html)
             self.assertEqual(db.execute('select body,data from articles').fetchone(),original)
-            self.assertIn('看板資訊<br>同步',Path('web.html').read_text(encoding='utf-8'))
+            self.assertIn('僅更新看板資訊',Path('web.html').read_text(encoding='utf-8'))
 
     def test_board_title_snapshot_survives_a_later_article_failure(self):
         import PyPtt

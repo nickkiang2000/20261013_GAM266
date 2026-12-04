@@ -40,6 +40,9 @@ def load_preferences():
         return {}
     if not isinstance(data, dict):
         return {}
+    if 'password' in data:
+        try:save_preferences(data)
+        except OSError:pass
     return {key: data[key] for key in PREFERENCE_FIELDS if isinstance(data.get(key), str)}
 
 

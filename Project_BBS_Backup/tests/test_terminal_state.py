@@ -137,7 +137,7 @@ class TerminalStateTests(unittest.TestCase):
             for n in saved:
                 post=store.body(db,'PTT2','NickBoy',n)
                 self.assertEqual(len(post['full_content'].splitlines()),30)
-                self.assertTrue(post['ansi_diagnostics']['two_reads_match'])
+                self.assertTrue(post['ansi_diagnostics']['read_attempts']==1)
             before=db.execute('select count(*) from digest_bodies').fetchone()[0]
             collect(session,db,'PTT2','NickBoy',['2-1'],True,lambda:None,lambda *a,**k:None)
             self.assertEqual(before,db.execute('select count(*) from digest_bodies').fetchone()[0])

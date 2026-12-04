@@ -24,7 +24,7 @@ from local_state import LOG_DIRECTORY, private_directory, JobLog, load_preferenc
 from manual_archive import check_ansi_target, prepare_ansi_article, store_ansi_article
 
 ROOT = Path(__file__).resolve().parent
-APP_VERSION = 'v3.0.12'
+APP_VERSION = 'v3.1.7'
 LOCAL_PORT = 18761
 TOKEN = secrets.token_urlsafe(32)
 REPAIR_KEY = secrets.token_bytes(32)
@@ -480,6 +480,30 @@ def repair_article(data, *, commit):
     return {'index_url': f'/reader/{reader}/index.html', 'folder': str(folder)}
 
 
+def digest_export_progress(stage,done,total):
+    if STATE.get('export_stage')!=stage:
+        timings=dict(STATE.get('export_timings') or {})
+        previous=STATE.get('export_stage');began=STATE.get('export_stage_started')
+        if previous in ('articles','index','portal') and began is not None:timings[previous]=round(time.monotonic()-began,3)
+        STATE.update(export_stage_started=time.monotonic(),export_timings=timings)
+    STATE.update(export_stage=stage,digest_exported=done,digest_export_total=total)
+
+
+def publish_library_portal(folder,job=None):
+    import archive_output
+    started=time.monotonic();digest_export_progress('portal',STATE.get('digest_exported',0),STATE.get('digest_export_total',0))
+    try:
+        result=archive_output.build_portal(Path(folder).resolve().parent)
+        STATE.update(portal_path=result['file'],portal_warning=None)
+        if job:job.event('library_portal',seconds=round(time.monotonic()-started,3),libraries=result['libraries'])
+    except Exception as exc:
+        STATE['portal_warning']='統一首頁未更新：'+str(exc)
+        if job:job.event('library_portal_warning',error=type(exc).__name__,reason=str(exc))
+    finally:
+        digest_export_progress('complete',STATE.get('digest_exported',0),STATE.get('digest_export_total',0))
+        if job:job.event('offline_export_stages',seconds=STATE.get('export_timings',{}))
+
+
 def export_progress(done, total):
     STATE.update(exported=done, export_total=total)
 
@@ -493,7 +517,8 @@ def publish_archive(db, folder, job=None, *, force=False):
     resolved=issue_records.resolve_stale_ccns_local_issues(db,evidence,job.path.parent if job else LOG_DIRECTORY)
     if job and resolved:job.event('ccns_local_issues_resolved',articles=resolved)
     count = export_html(db, folder, progress=export_progress, force=force, stats=stats,
-                        issue_evidence=evidence)
+                        issue_evidence=evidence,digest_progress=digest_export_progress)
+    publish_library_portal(folder,job)
     STATE['html_written'] = stats['written']
     STATE['html_rendered'] = stats['rendered']
     if job:
@@ -520,12 +545,13 @@ def publish_archive(db, folder, job=None, *, force=False):
     return count
 
 
-def export_existing(folder, content_kind="articles", site=None, board=None):
+def export_existing(folder, content_kind="articles", site=None, board=None, *, confirmations=()):
     job = None
     result = 'failed'
     try:
         STATE['folder'] = str(folder)
         STATE['content_kind']='digest_refresh' if content_kind=='digest' else 'articles'
+        STATE.update(export_stage='prepare',export_stage_started=time.monotonic(),export_timings={},digest_exported=0,digest_export_total=0,portal_warning=None)
         if not (folder / 'articles.sqlite3').is_file():
             STATE['message'] = '找不到 articles.sqlite3，請選擇先前的備份資料夾。'
             return
@@ -536,16 +562,13 @@ def export_existing(folder, content_kind="articles", site=None, board=None):
         with closing(database(folder)) as db:
             STATE['local_count'] = db.execute('SELECT count(*) FROM articles').fetchone()[0]
             if content_kind=='digest':
-                import digest_archive,archive
+                STATE.update(digest_nodes=[],digest_revision=0,digest_context=dict(site=site,board=board,folder=str(folder.parent)))
+                import digest_archive
                 STATE['phase']='export'
-                stats={}
-                count=archive.export_html(db,folder,index_only=True,force=True,stats=stats)
-                STATE['digest_offline_items']=digest_archive.offline_items(db,site,board)
-                nodes=digest_archive.entries(db,site,board)
-                STATE['local_count']=len(nodes)
-                STATE['digest_progress']=dict(current='',discovered=len(nodes),directories=sum(n['kind']=='directory' for n in nodes),saved=sum(n['status']=='saved' for n in nodes),restricted=sum(n['status']=='restricted' for n in nodes),failed=sum(n['status']=='failed' for n in nodes))
-                STATE['html_written']=stats.get('written',0)
-                STATE['exported']=count
+                result_stats=digest_archive.refresh_offline(db,folder,site,board,force=True,confirmations=confirmations,progress=digest_export_progress)
+                STATE.update(result_stats);count=result_stats['exported']
+                STATE.update(digest_nodes=digest_archive.entries(db,site,board),digest_revision=1)
+                publish_library_portal(folder,job)
                 token=secrets.token_urlsafe(24);READERS[token]=folder.resolve()
                 STATE.update(index_path=str(folder/'index.html'),index_url=f'/reader/{token}/index.html')
             else:count = publish_archive(db, folder, job=job, force=True)
@@ -790,6 +813,7 @@ def download_article(api, db, site, board, aid, *, source_index=None, existing=N
 
 
 def sync_board_info_enabled(config):
+    if config.get('mode') == 'info':return True
     if 'sync_board_info' in config:return bool(config['sync_board_info'])
     return any(bool(config.get(k)) for k in ('refresh_board_info','refresh_title','refresh_pins','capture_entrance'))
 
@@ -915,6 +939,9 @@ def work(config):
     article_started = None
     query_seconds = None
     result = 'done'
+    info_only = config.get('mode') == 'info'
+    info_changed = False
+    cursor = None
     board = config['board']
     site = config['site']
     fresh_seconds = 0.0
@@ -930,8 +957,13 @@ def work(config):
         job = JobLog()
         STATE['log_path'] = str(job.path)
         mode = config.get('mode', 'new')
-        if config.get('aid') and mode != 'test':
+        if config.get('aid') and mode not in ('test', 'info'):
             mode = 'single'
+        if mode=='continue':
+            from continuation import Cursor
+            cursor=Cursor(db,site,board,'articles',task_id=config.get('continuation_id'))
+            config.update(cursor.config)
+            config['sync_board_info']=False
         capture_mode = (config.get('capture_mode') or 'line') if config.get('aid') else 'page'
         backup_mode = config.get('backup_mode', 'recheck')
         height = 24 if site == 'CCNS' else (FALLBACK_HEIGHT if config.get('aid') and config.get('short_terminal') else 100)
@@ -1002,6 +1034,7 @@ def work(config):
                 pages=run_station(lambda: session.capture_board_entrance(board))
                 from screen_backup import save_entrance
                 digest=save_entrance(db,site,board,pages)
+                info_changed = True
                 STATE['entrance_status']=session.entrance_status
                 job.event('board_entrance',pages=len(pages),digest=digest,status=session.entrance_status)
             except DownloadStopped:raise
@@ -1017,6 +1050,7 @@ def work(config):
             STATE.update(phase='board_info',message='正在同步看板資訊：列表盤點…')
             try:
                 board_snapshot = run_station(lambda: refresh_board_info(session, db, site, board, job, capture_only=True))
+                info_changed = True
             except DownloadStopped:
                 raise
             except Exception as metadata_error:
@@ -1025,6 +1059,14 @@ def work(config):
                 STATE['board_info_error'] = type(metadata_error).__name__
                 # Continue only from a verified list; never send article keys blindly.
                 if not session.confirm_list(board): raise
+        if info_only:
+            if STATE.get('entrance_status') == 'failed' or STATE.get('board_info_error'):
+                result = 'pending'
+                STATE['message'] = '看板資訊更新未完成，已保留取得的資料；未下載文章正文。'
+            else:
+                STATE['message'] = '看板資訊更新完成（標題、置底清單、進版畫面）；未下載文章正文。'
+            job.event('board_info_only', complete=result == 'done', article_bodies_downloaded=0)
+            return
         if config.get('aid'):
             STATE.update(phase='download', scanned=0, batch_total=1)
             aid = config['aid']
@@ -1056,7 +1098,14 @@ def work(config):
         pending = db.execute('''SELECT first_index,last_index,direction,backup_mode,selected_indices FROM batch_ranges
                                 WHERE site=? AND board=? AND completed=0''', (site, board)).fetchone()
         resumed = pending is not None and not config.get('new_batch')
-        if resumed:
+        if mode=='continue':
+            start,original_end=cursor.config['first'],cursor.config['last']
+            direction=cursor.config['direction'];backup_mode=cursor.config['backup_mode']
+            selected_indices=cursor.config.get('selected_indices')
+            if newest<original_end:raise BoardNavigationError('站上編號範圍已改變，請改用登入新下載確認範圍')
+            end=original_end;expected_count=len(selected_indices) if selected_indices else end-start+1
+            resumed=True
+        elif resumed:
             start, original_end, direction, backup_mode, selected = pending
             selected_indices = json.loads(selected) if selected else None
             end = min(newest, original_end)
@@ -1100,6 +1149,19 @@ def work(config):
                                                       json.dumps(selected_indices) if selected_indices else None))
         indices = selected_indices or (range(end, start - 1, -1) if direction == 'newest' else range(start, end + 1))
         planned_count = len(indices)
+        if mode=='new':
+            from continuation import Cursor
+            cursor=Cursor(db,site,board,'articles',dict(first=start,last=original_end,direction=direction,backup_mode=backup_mode,selected_indices=selected_indices,capture_mode=session.capture_mode))
+        resume_position=cursor.progress.get('position',0) if mode=='continue' else 0
+        if mode=='continue' and resume_position and not (cursor.progress.get('anchor') or {}).get('aid'):
+            raise BoardNavigationError('舊進度沒有可核對的文章身分，請以登入新下載補齊備份')
+        if mode=='continue' and cursor.progress.get('anchor'):
+            anchor=cursor.progress['anchor'];check=query_article_index(anchor['index'])
+            if (anchor.get('aid') and check.get('aid')!=anchor['aid']) or (check.get('index') not in (None,anchor['index'])):
+                raise BoardNavigationError('接續定位的文章身分已改變，請改用登入新下載')
+            job.event('continuation_anchor',index=anchor['index'],matched=True)
+        if cursor and resume_position>=planned_count:
+            cursor.finish();STATE['message']='原任務範圍已處理完畢；失敗項仍保留待查。';return
         job.event('range', start=start, end=end, direction=direction, resumed=resumed,
                   capture_mode=session.capture_mode, backup_mode=backup_mode,
                   newest=newest, first_scan=indices[0], last_scan=indices[-1], planned_count=planned_count,
@@ -1107,11 +1169,13 @@ def work(config):
                   saved_end=original_end, board_query_seconds=board_query_seconds, selected_indices=selected_indices)
         STATE.update(phase='download', batch_start=start, batch_end=end, scanned=0, batch_total=planned_count,
                      direction=direction, resumed=resumed, site=site, board=board, selected_indices=selected_indices)
-        checkpoints = resume_checkpoints(db, site, board) if resumed else {}
-        deferred_failures = repeated_read_failures(db, site, board, job.path.parent) if resumed else {}
+        checkpoints = resume_checkpoints(db, site, board) if resumed and mode!='continue' else {}
+        deferred_failures = repeated_read_failures(db, site, board, job.path.parent) if resumed and mode!='continue' else {}
         deferred_open = 0
         checked_until = skip_until = items_since_rest = 0
+        if mode=='continue':STATE['scanned']=resume_position
         for position, idx in enumerate(indices):
+            if position<resume_position:continue
             if STOP.is_set():
                 result = 'stopped'
                 STATE['message'] = '已停止；已完成的文章已保存。'
@@ -1172,6 +1236,10 @@ def work(config):
             query = query_article_index(idx)
             query_seconds = round(time.monotonic() - stage_started, 3)
             aid = query.get('aid')
+            if mode=='continue' and position==resume_position and cursor.progress.get('active'):
+                active=cursor.progress['active']
+                if active['index']!=idx or (active.get('aid') and active['aid']!=aid):raise BoardNavigationError('未完成文章身分已變動，請改用登入新下載')
+            if cursor:cursor.update(active=dict(index=idx,aid=aid))
             query_index = query.get('index')
             wrong_index = bool(query_index and query_index != idx)
             existing = stored_article(db, site, board, aid) if aid and not wrong_index else None
@@ -1268,6 +1336,7 @@ def work(config):
                     details.update(coverage=STATE.get('ansi_coverage', {}), capture=STATE['ansi_diagnostics'])
                     added = outcome != 'diagnostic_saved'
                 body_seconds = round(time.monotonic() - stage_started, 3)
+            if cursor:cursor.update(position=position+1,active=None,anchor=dict(index=idx,aid=aid) if aid else cursor.progress.get('anchor'))
             STATE['scanned'] += 1
             items_since_rest += 1
             job.event('article', index=idx, aid=aid, outcome=outcome, position=STATE['scanned'],
@@ -1285,6 +1354,7 @@ def work(config):
                 STATE['message'] = '已停止。下次登入同一看板會接回這批。'
                 break
         else:
+            if cursor:cursor.finish()
             if STATE['unresolved'] > deferred_open:
                 result = 'pending'
                 STATE['message'] = '已掃完範圍，仍有文章待查。可登入續傳。'
@@ -1295,6 +1365,8 @@ def work(config):
                     db.execute('UPDATE batch_ranges SET completed=1 WHERE site=? AND board=?', (site, board))
                 STATE['message'] = (f'本次範圍處理完畢，{deferred_open} 篇讀取待查。可用「單篇測試修正」重試。'
                                     if deferred_open else '本次範圍處理完畢。')
+        if mode=='continue' and result in ('done','pending'):
+            STATE['message']+=' 先前已處理的待查項目未重試，可另行填入待查後登入新下載。'
         if sync_info and result not in ('stopped', 'failed', 'disconnected') and not STOP.is_set():
             stage = 'board_metadata'
             stage_started = time.monotonic()
@@ -1395,7 +1467,7 @@ def work(config):
                 job.event('logout', method='transport_close',
                           seconds=round(time.monotonic() - logout_started, 3), error=logout_error)
         if db:
-            if (any(STATE.get(key) for key in ('saved', 'skipped', 'resumed_verified', 'reused_local',
+            if ((info_only and info_changed) or any(STATE.get(key) for key in ('saved', 'skipped', 'resumed_verified', 'reused_local',
                                                'kept_previous', 'unavailable', 'unresolved'))
                     or db.execute('SELECT 1 FROM article_issues LIMIT 1').fetchone()):
                 message = STATE['message']
@@ -1456,19 +1528,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, html.replace('__TOKEN__', TOKEN).replace('__APP_VERSION__', APP_VERSION), 'text/html')
         if self.path in ('/downloader-guide.html', '/ReadMe.html', '/help.html'):
             return self.reply(200, (ROOT / 'downloader-guide.html').read_text(encoding='utf-8'), 'text/html')
-        if self.path == '/status':
-            return self.reply(200,json.dumps({**STATE, 'version': APP_VERSION, 'source_version': source_version(), 'rate_limits': active_rate_limits()},ensure_ascii=False))
+        if self.path == '/status' or self.path.startswith('/status?'):
+            from urllib.parse import urlsplit,parse_qs
+            snapshot=dict(STATE)
+            known=parse_qs(urlsplit(self.path).query).get('digest',[''])[0]
+            revision=str(snapshot.get('task_id',''))+':'+str(snapshot.get('digest_revision',''))
+            if known and known==revision:snapshot.pop('digest_nodes',None)
+            return self.reply(200,json.dumps({**snapshot, 'version': APP_VERSION, 'source_version': source_version(), 'rate_limits': active_rate_limits()},ensure_ascii=False))
         if self.path == '/preferences':
             return self.reply(200,json.dumps(load_preferences(),ensure_ascii=False))
         reader = re.fullmatch(
-            r'/reader/([A-Za-z0-9_-]+)/(index\.html|ReadMe\.html|help\.html|search-data\.js|(?:articles|digest)/[0-9a-f]{64}\.html)',
-            self.path)
+            r'/reader/([A-Za-z0-9_-]+)/(index\.html|ReadMe\.html|help\.html|search-data\.js|(?:articles|digest)/[0-9a-f]{64}\.html|digest/[0-9a-f]{64}\.js)',
+            self.path.split('?',1)[0])
         if reader and reader[1] in READERS:
             folder = READERS[reader[1]]
             path = (folder / reader[2]).resolve()
             if path.is_relative_to(folder) and path.is_file():
                 kind = 'text/javascript' if path.suffix == '.js' else 'text/html'
-                return self.reply(200, path.read_text(encoding='utf-8'), kind)
+                content=path.read_text(encoding='utf-8')
+                if reader[2]=='index.html':
+                    import archive_output,sys
+                    content=archive_output.portal_for_http(sys.modules[__name__],folder,content)
+                return self.reply(200,content,kind)
         self.reply(404,'{}')
     def do_POST(self):
         expected=f'http://127.0.0.1:{self.server.server_port}'
@@ -1476,12 +1557,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403,'{}')
         try:
             size=int(self.headers.get('Content-Length','0'))
-            limit = 6 * 1024 * 1024 if self.path in ('/repair-preview', '/repair-import') else 16384
+            limit = 6 * 1024 * 1024 if self.path in ('/repair-preview', '/repair-import') else 1024 * 1024 if self.path=='/digest/start' else 16384
             if not 0 <= size <= limit: raise ValueError()
             data=json.loads(self.rfile.read(size) or b'{}')
             if not isinstance(data, dict):
                 raise ValueError()
-            if self.path in ('/digest/start','/digest/tree'):
+            if self.path=='/continuation':
+                import continuation
+                site,board=data.get('site'),data.get('board','')
+                if site not in SITES or not valid_board(site,board):raise ValueError()
+                kind=data.get('content_kind','articles')
+                if kind not in ('articles','digest'):raise ValueError()
+                root=Path(data['folder']).expanduser()
+                if not root.is_absolute():raise ValueError()
+                folder=archive_destination(root.resolve(),site,board)
+                saved=continuation.pending(folder,site,board,kind)
+                return self.reply(200,json.dumps(dict(pending=saved,reason='' if saved else '沒有可接續任務；舊版任務若未保存游標，請以登入新下載／補齊備份繼續補漏。'),ensure_ascii=False))
+            if self.path=='/output':
+                import archive_output,sys
+                return archive_output.handle(sys.modules[__name__],self,data)
+            if self.path in ('/digest/start','/digest/tree','/digest/annotate'):
                 import digest_jobs,sys
                 return digest_jobs.handle(sys.modules[__name__],self,data)
             if self.path == '/preferences':
@@ -1531,8 +1626,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, json.dumps({'folder': str(folder), 'pending': find_pending_range(
                     folder, site, board, with_progress=True)}))
             if self.path == '/start':
-                if mode not in ('new', 'resume', 'test'):
+                if mode not in ('new', 'resume', 'test', 'info', 'continue'):
                     raise ValueError()
+                if mode=='continue':
+                    import continuation
+                    saved=continuation.pending(folder,site,board,'articles')
+                    if not saved or saved['id']!=data.get('continuation_id'):raise ValueError('接續任務已變動，請重新查詢')
+                    data['backup_mode']=saved['config']['backup_mode']
+                    data['sync_board_info']=False
                 aid = ''
                 if mode == 'test':
                     aid = data['aid'].strip().removeprefix('#') if isinstance(data['aid'], str) else ''
@@ -1600,7 +1701,7 @@ class Handler(BaseHTTPRequestHandler):
                              result=None, wait_kind=None, wait_until=None,
                              manual_replaced=0, facsimile_saved=0, diagnostic_saved=0, task_id=secrets.token_urlsafe(12),
                              content_kind=None,digest_progress={},digest_offline_items=0,
-                             operation=('test' if mode == 'test' else 'download') if self.path == '/start' else ('digest' if data.get('content_kind')=='digest' else 'export'))
+                             operation=('test' if mode == 'test' else 'board_info' if mode == 'info' else 'download') if self.path == '/start' else ('digest' if data.get('content_kind')=='digest' else 'export'))
                 STOP.clear()
                 threading.Thread(target=target,args=args,daemon=True).start()
             self.reply(200,json.dumps({'folder': str(folder)}))

@@ -27,6 +27,26 @@ SCROLL_MAX_SECONDS = 2700
 TAIPEI = timezone(timedelta(hours=8))
 
 
+def article_footer(screen):
+    """Shared complete reader status; missing extents are valid only for station personalization."""
+    footer=next((row for row in reversed(screen.splitlines()) if row.strip()), '')
+    match=re.match(r'^\s*瀏覽\s*第\s*(\d+)(?:\s*/\s*(\d+))?\s*頁\s*\(\s*(\d{1,3})%\s*\)',footer)
+    if not match:return None
+    page,total,percent=int(match[1]),int(match[2]) if match[2] else None,int(match[3])
+    if page<1 or total is not None and (total<page or total<1) or not 0<=percent<=100:return None
+    extent=re.search(r'目前顯示.*?第\s*(\d+)\s*~\s*(\d+)\s*行',footer)
+    personal='此頁內容會依閱讀者不同' in footer and '原文未必有您的資料' in footer
+    if not extent and not personal:return None
+    first,last=map(int,extent.groups()) if extent else (None,None)
+    if extent and last<first:return None
+    return dict(footer=footer,page=page,total=total,percent=percent,first=first,last=last,personalized=personal)
+
+
+def empty_article_notice(screen):
+    rows=[row.strip() for row in screen.splitlines() if row.strip()]
+    return len(rows)==1 and bool(re.fullmatch(r'◆\s*此文章無內容\s*(?:\[\s*按任意鍵繼續\s*\]|按任意鍵繼續)',rows[0]))
+
+
 class ArticleTargetUnit(connect_core.TargetUnit):
     """Recognize the personalized article footer while keeping SDK target IDs."""
     def __init__(self, target, *, ready=None, **kwargs):
@@ -55,17 +75,10 @@ class ArticleTargetUnit(connect_core.TargetUnit):
             return False
         if super().is_match(screen, cursor):
             return True
-        footer = screen.rstrip('\n').rsplit('\n', 1)[-1]
-        match = re.search(r'^\s*瀏覽\s*第\s*\d+\s*/\s*\d+\s*頁\s*\(\s*(\d{1,3})%\s*\)', footer)
-        if not match or '此頁內容會依閱讀者不同' not in footer or '原文未必有您的資料' not in footer:
-            return False
-        percent = int(match[1])
-        if not 0 <= percent <= 100:
-            return False
-        if self.detect_target == screens.Target.PostEnd:
-            accepted = percent == 100
-        else:
-            accepted = self.detect_target == screens.Target.InPost
+        status=article_footer(screen)
+        if not status or not status['personalized']:return False
+        accepted=(self.detect_target==screens.Target.PostEnd and status['percent']==100
+                  or self.detect_target==screens.Target.InPost)
         if accepted:
             self._current_match += 1
         return accepted
@@ -502,9 +515,7 @@ class BoardSession:
         return True
 
     def _is_empty_article_notice(self):
-        rows = [row.strip() for row in self._screen().splitlines() if row.strip()]
-        return len(rows) == 1 and bool(re.fullmatch(
-            r'◆\s*此文章無內容\s*(?:\[\s*按任意鍵繼續\s*\]|按任意鍵繼續)', rows[0]))
+        return empty_article_notice(self._screen())
 
     def _acknowledge_empty_article(self):
         if not self._is_empty_article_notice():

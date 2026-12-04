@@ -3,6 +3,27 @@ from collections import deque
 from PyPtt import screens
 
 
+def station_clock_row(row):
+    """Normalize only the observed PTT reader clock template; keep paint and count."""
+    import re
+    from datetime import datetime
+    from itertools import groupby
+    text,runs=row
+    match=re.fullmatch(r'現在已經(?P<clock>\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2} (?:Mon|Tue|Wed|Thu|Fri|Sat|Sun))了,時間是不會等待任何人的,而你只不過是\d+人之一',text)
+    if not match:return row,None
+    clock=match['clock']
+    try:
+        moment=datetime.strptime(clock[:19],'%m/%d/%Y %H:%M:%S')
+        if ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'][moment.weekday()]!=clock[-3:]:return row,None
+    except ValueError:return row,None
+    start,end=match.span('clock');normalized=text[:start]+'00/00/0000 00:00:00 Xxx'+text[end:]
+    if not runs:return (normalized,()),clock
+    styles=[tuple(style) for value,style in runs for _ in value]
+    if ''.join(value for value,style in runs)!=text or len(styles)!=len(text):return row,None
+    cells=list(zip(normalized,styles));packed=tuple((''.join(char for char,style in group),key) for key,group in groupby(cells,key=lambda pair:pair[1]))
+    return (normalized,packed),clock
+
+
 def padding(row):
     text, runs = row
     return not text.strip() and not any(token.startswith('b') for _, style in runs for token in style)
@@ -101,6 +122,7 @@ def overlap_candidates(previous, current):
 class ScrollCapture:
     def __init__(self):
         self.rows = []
+        self.dynamic_clock=False;self.dynamic_observations=set();self.tail_repaint_rows=set()
         self.previous = None
         self.last_range = None
         self.end = None
@@ -144,7 +166,16 @@ class ScrollCapture:
                 continuing = False
         return result, continuing
 
+    def comparison_key(self,row):
+        if self.dynamic_clock:
+            row,value=station_clock_row(row)
+            if value:self.dynamic_observations.add(value)
+        return painted_key(row)
+
     def row_key(self, row):
+        if self.dynamic_clock:
+            row,value=station_clock_row(row)
+            if value:self.dynamic_observations.add(value)
         text, runs = row
         marker = wrap_prefix(row)
         base = marker[0] if marker else text.rstrip(' ').removesuffix('\\')
@@ -306,6 +337,63 @@ class ScrollCapture:
             self.confirmed_repaint_rows.add(absolute+1)
         return [(overlap, 0)]
 
+    def confirm_colored_repaint(self, current, shifted, first, last):
+        """A repeated repaint and distinct adjacent viewport confirm observed colors.
+
+        Only identical glyph sequences with unique overlap may replace old paint.
+        No row is added or removed here. Caller proves a second identical repaint.
+        """
+        if self.previous is None or self.last_range is None or first is None:return []
+        old=self.previous
+        matches=[k for k in range(3,min(len(old),len(current))+1)
+                 if [r[0] for r in old[-k:]]==[r[0] for r in current[:k]]
+                 and len({r[0] for r in current[:k] if r[0].strip()})>=3]
+        if len(matches)!=1:return []
+        k=matches[0];changes=[i for i in range(k) if painted_key(old[-k+i])!=painted_key(current[i])]
+        # Colors must be independently visible from the preceding source position.
+        anchors=overlap_candidates([painted_key(r) for r in shifted],[painted_key(r) for r in current])
+        if len(anchors)!=1 or not changes or max(changes)>=anchors[0]:return []
+        # A source shift must agree with the established physical/logical prefix.
+        removed=len(old)-k;prefix,pending=self.fold(old[:removed])
+        if pending or first-self.last_range[0]!=len(prefix):return []
+        repaired=[]
+        for i in changes:
+            absolute=len(self.rows)-k+i
+            self.rows[absolute]=current[i];self.previous[len(old)-k+i]=current[i]
+            self.confirmed_repaint_rows.add(absolute+1);repaired.append(absolute+1)
+        return repaired
+
+    def confirm_tail_repaint(self,current,shifted,repeat):
+        """Adopt only observed colors corroborated by a distinct shifted viewport.
+
+        Glyphs, row order and body length cannot change. EOF identity/extent and
+        stable repeated End are checked by the caller before this repair.
+        """
+        if self.result is None or self.error or current!=repeat:return []
+        def trim(rows):
+            rows=list(rows)
+            while rows and padding(rows[-1]):rows.pop()
+            return rows
+        target=trim(current);known=trim(self.rows)
+        if len(target)<3 or len(target)>len(known):return []
+        before=known[-len(target):]
+        if [r[0] for r in before]!=[r[0] for r in target]:return []
+        changes=[i for i,(old,new) in enumerate(zip(before,target)) if self.comparison_key(old)!=self.comparison_key(new)]
+        anchors={old[0] for old,new in zip(before,target) if old[0].strip() and self.comparison_key(old)==self.comparison_key(new)}
+        overlap=overlap_candidates([self.comparison_key(r) for r in shifted],[self.comparison_key(r) for r in current])
+        if not changes or len(anchors)<3 or len(overlap)!=1 or max(changes)>=overlap[0]:return []
+        start=len(known)-len(target);updated=list(self.rows)
+        for i in changes:updated[start+i]=target[i]
+        folded,pending=self.fold(updated)
+        if pending or len(folded)!=len(self.result):return []
+        self.rows=updated;self.result=folded
+        previous_start=len(self.rows)-len(self.previous)
+        for i in changes:
+            absolute=start+i
+            if absolute>=previous_start:self.previous[absolute-previous_start]=target[i]
+            self.tail_repaint_rows.add(absolute+1)
+        return [start+i+1 for i in changes]
+
     def record_failure(self, current, first, last, reason):
         snapshot = {'accepted': list(self.previous), 'observed': list(current),
                     'accepted_range': self.last_range, 'reported': [first, last], 'reason': reason}
@@ -313,7 +401,7 @@ class ScrollCapture:
             self.first_failure = snapshot
         self.last_failure = snapshot
 
-    def observe(self, styled, first, last, at_end):
+    def observe(self, styled, first, last, at_end, *, start_verified=False):
         self.result = None
         if styled is None:
             self.waiting += 1
@@ -323,18 +411,18 @@ class ScrollCapture:
         current = [visible_row(row) for row in raw]
         self.trailing_controls_removed += sum(len(old[0])-len(new[0]) for old, new in zip(raw, current))
         if self.previous is None:
-            if first != 1:
+            if first != 1 and not (start_verified and first is None and last is None):
                 self.error = 'missing_start'
                 self.waiting += 1
                 return
             self.rows = current[:]
             self.previous = current
-            self.last_range = (first, last)
+            self.last_range = (first, last) if first is not None else None
             self.last_accepted = current
             folded, pending = self.fold(current)
             # A first screen can expose one extra source line. A blank final
             # cell alone cannot establish that offset.
-            self.initial_extra = int(len(folded) + int(pending) == last + 1 and not padding(current[-1]))
+            self.initial_extra = int(last is not None and bool(current) and len(folded) + int(pending) == last + 1 and not padding(current[-1]))
             self.revision += 1
         elif current == self.previous and ((first, last) == self.last_range or first is None):
             pass
@@ -379,14 +467,16 @@ class ScrollCapture:
         folded, pending = self.fold(self.rows)
         difference = len(folded) - last if last is not None else None
         if not at_end:
-            if last is not None and not pending and current and not padding(current[-1]):
-                self.offsets.append(difference)
+            if last is not None and not pending and current:
+                prefix,prefix_pending=self.fold(self.rows[:-len(current)])
+                anchored=(first is not None and not prefix_pending and len(prefix)+1-first==difference and self.revision>=3)
+                if not padding(current[-1]) or anchored:self.offsets.append(difference)
             return
         if last is None:
             # Only the recognized personalized footer reaches this path.
             # PostEnd plus an unbroken, colored screen chain provides EOF
             # evidence even though the station deliberately hides numbering.
-            if pending or self.previous is None or self.revision < 2:
+            if pending or self.previous is None or self.revision < 2 and not start_verified:
                 self.error = 'end_extent_unavailable'
                 return
             self.end_without_extent = True
@@ -436,4 +526,5 @@ class ScrollCapture:
                 'viewport_edge_reused_rows': sorted(self.viewport_edge_reused_rows),
                 'confirmed_repaint_rows': sorted(self.confirmed_repaint_rows),
                 'blank_source_advances': self.blank_source_advances,
+                'tail_repaint_rows':sorted(self.tail_repaint_rows),'dynamic_clock_values':sorted(self.dynamic_observations),
                 'accepted_display_rows': self.rows if self.error and self.end is not None else None}
