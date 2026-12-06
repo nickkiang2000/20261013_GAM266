@@ -145,3 +145,69 @@ class ScrollCaptureTests(unittest.TestCase):
         with patch.object(session,'_send_article_key',side_effect=send):
             self.assertIsNone(session._read_numbered_article(lambda:numbering))
         self.assertEqual(count,7)
+
+
+class CorroboratedRepaintV312Tests(unittest.TestCase):
+    def fixture(self):
+        from collections import deque
+        rows=[('unique '+str(i),(('unique '+str(i),()),)) for i in range(35)]
+        c=ScrollCapture();c.rows=rows[:26];c.previous=rows[3:26];c.last_range=(4,25);c.revision=4;c.offsets.extend([1,1])
+        painted=list(rows)
+        for i in (24,25):painted[i]=(rows[i][0],((rows[i][0],('f1',)),))
+        return c,rows,painted
+    def test_stable_end_range_corrobates_one_row_first_range_lag(self):
+        c,rows,painted=self.fixture();changed=c.confirm_colored_repaint(painted[5:28],painted[4:27],5,27)
+        self.assertEqual(changed,[25,26]);self.assertEqual(c.rows[24],painted[24]);self.assertTrue(c.range_reconciliations)
+    def test_changed_glyph_or_uncorroborated_colors_are_rejected(self):
+        c,rows,painted=self.fixture();broken=list(painted[5:28]);broken[19]=('different text',())
+        self.assertEqual(c.confirm_colored_repaint(broken,painted[4:27],5,27),[])
+        self.assertEqual(c.confirm_colored_repaint(painted[5:28],rows[4:27],5,27),[])
+        self.assertEqual(c.rows,rows[:26])
+    def test_repeated_frame_and_distinct_position_recover_in_shared_observer(self):
+        c,rows,painted=self.fixture()
+        def packed(part):return [CapturedLine(text,runs) for text,runs in part]
+        c.observe(packed(painted[5:28]),5,27,False);self.assertEqual(c.error,'overlap_missing')
+        c.observe(packed(painted[5:28]),5,27,False);self.assertEqual(c.error,'overlap_missing')
+        c.observe(packed(painted[6:29]),6,28,False)
+        self.assertIsNone(c.error);self.assertEqual(c.rows[24],painted[24]);self.assertEqual(len(c.rows),29)
+
+
+class ReaderSeamsV313Tests(unittest.TestCase):
+    def pack(self,rows):return [CapturedLine(t,r) for t,r in rows]
+    def test_space_foreground_is_equivalent_on_same_background_only(self):
+        from scroll_capture import painted_key,viewport_key
+        a=(' x',((' ',('b4','f7','hl')),('x',('f2',))))
+        b=(' x',((' ',('b4',)),('x',('f2',))))
+        self.assertEqual(painted_key(a),painted_key(b))
+        self.assertNotEqual(painted_key(a),painted_key((' x',((' ',('b1',)),('x',('f2',))))))
+        self.assertNotEqual(painted_key(a),painted_key((' x',((' ',('b4',)),('x',('f3',))))))
+        self.assertNotEqual(viewport_key(('x ',(('x',()),(' ',('b4',))))),viewport_key(('x',())))
+    def test_initial_sparse_seam_requires_two_distinct_numbered_views(self):
+        body=[('',()) for _ in range(30)];body[11]=('unique anchor',());body[25]=('next sentence',())
+        c=ScrollCapture();c.observe(self.pack(body[:23]),1,23,False)
+        c.observe(self.pack(body[1:24]),2,24,False);self.assertEqual(c.error,'overlap_missing')
+        c.observe(self.pack(body[1:24]),2,24,False);self.assertEqual(c.error,'overlap_missing')
+        c.observe(self.pack(body[3:26]),4,26,False)
+        self.assertIsNone(c.error);self.assertEqual(c.rows,body[:26]);self.assertEqual(len(c.sparse_initial_seams),1)
+    def test_sparse_seam_rejects_wrong_extent_anchor_and_painted_blanks(self):
+        base=[('',()) for _ in range(30)];base[11]=('unique anchor',())
+        for kind in ('extent','glyph','background','duplicate','allblank'):
+            body=list(base)
+            if kind=='duplicate':body[13]=body[11]
+            if kind=='allblank':body[11]=('',())
+            c=ScrollCapture();c.observe(self.pack(body[:23]),1,23,False)
+            c.observe(self.pack(body[1:24]),2,24,False)
+            current=list(body[3:26])
+            if kind=='glyph':current[8]=('changed anchor',())
+            if kind=='background':current[7]=(' ',((' ',('b4',)),))
+            c.observe(self.pack(current),4,27 if kind=='extent' else 26,False)
+            self.assertIsNotNone(c.error,kind);self.assertEqual(len(c.rows),23)
+    def test_repaint_with_unpainted_margin_needs_independent_matching_paint(self):
+        for disagree in (False,True):
+            c,rows,painted=CorroboratedRepaintV312Tests().fixture()
+            current=list(painted[5:28]);shifted=list(painted[4:27])
+            text,runs=current[19];current[19]=(text+' ',runs+((' ',()),))
+            if disagree:shifted[20]=(shifted[20][0],((shifted[20][0],('f3',)),))
+            fixed=c.confirm_colored_repaint(current,shifted,5,27)
+            if disagree:self.assertEqual(fixed,[]);self.assertEqual(c.rows,rows[:26])
+            else:self.assertTrue(fixed);self.assertEqual(c.rows[24],current[19])

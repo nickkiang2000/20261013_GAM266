@@ -57,8 +57,19 @@ def export_package(folder,site,board,path,output,*,check_stop=None):
             row=dict(n,site=site,board=board,parent='' if n['parent']==path else n['parent'],seen=time.time())
             model.execute('INSERT INTO digest_entries VALUES('+','.join('?' for _ in columns)+')',[row[k] for k in columns])
             if n['kind']=='directory' and n['status']=='listed':model.execute('INSERT INTO digest_directories VALUES(?,?,?,?,?)',(site,board,n['path'],1,time.time()))
+            if n.get('display_title_source')=='root_i':
+                hint=source.execute('SELECT site,board,path,fingerprint,title,index_fingerprint FROM digest_title_hints WHERE site=? AND board=? AND path=? AND fingerprint=?',(site,board,n['path'],n['fingerprint'])).fetchone()
+                if hint:model.execute('INSERT INTO digest_title_hints VALUES(?,?,?,?,?,?)',hint)
+            if n.get('display_title_truncated'):
+                model.execute('INSERT OR IGNORE INTO digest_title_clips VALUES(?,?,?,?)',(site,board,n['path'],n['fingerprint']))
+            if n.get('recovered_locally'):model.execute('INSERT OR IGNORE INTO digest_recovered_entries VALUES(?,?,?,?)',(site,board,n['path'],n['fingerprint']))
+            for fp,version in store.offline_versions(source,site,board,n):
+                model.execute('INSERT OR IGNORE INTO digest_bodies VALUES(?,?,?,?,?)',(site,board,n['path'],fp,json.dumps(version,ensure_ascii=False)))
+                model.execute('INSERT OR IGNORE INTO digest_offline_links VALUES(?,?,?,?,?)',(site,board,n['path'],n['fingerprint'],fp))
             body=store.body(source,site,board,n)
             if body:model.execute('INSERT INTO digest_bodies VALUES(?,?,?,?,?)',(site,board,n['path'],n['fingerprint'],json.dumps(body,ensure_ascii=False)))
+            if body and body.get('manual_ansi'):
+                model.execute('INSERT INTO digest_manual_imports VALUES(?,?,?,?,?)',(site,board,n['path'],n['fingerprint'],body['manual_ansi']['original']))
         model.commit()
         output.parent.mkdir(parents=True,exist_ok=True)
         if output.exists():raise ValueError('輸出檔已存在，請選擇新檔名')

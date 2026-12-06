@@ -81,12 +81,29 @@ def painted_key(row):
     cells=[]
     for value, style in runs:
         for char in value:
-            cells.append((char, () if char==' ' and not any(token.startswith('b') for token in style) else style))
+            # Foreground and intensity do not paint an ordinary space. Keep
+            # every background and unknown attribute so visible fills cannot merge.
+            space_style=tuple(token for token in style if token!='hl' and not (len(token)==2 and token[0]=='f' and token[1] in '01234567'))
+            cells.append((char, space_style if char==' ' else style))
     if ''.join(char for char,_ in cells) != text: return row
     normalized=[]
     for style, group in groupby(cells,key=lambda cell:cell[1]):
         normalized.append((''.join(char for char,_ in group),style))
     return text, tuple(normalized) if any(style for _,style in normalized) else ()
+
+
+def viewport_key(row):
+    """Comparison-only key for corroborated redraws; retain painted end cells.
+
+    Actual archived rows are never stripped. A shorter trailing unpainted margin
+    can arise when the same source row is repainted in another viewport.
+    """
+    text,runs=painted_key(row)
+    styles=[style for value,style in runs for _ in value] if runs else [()]*len(text)
+    if len(styles)!=len(text):return text,tuple((value,tuple(style)) for value,style in runs)
+    stop=len(text)
+    while stop and text[stop-1]==' ' and not styles[stop-1]:stop-=1
+    return text[:stop],tuple(styles[:stop])
 
 
 def edge_extension(a, b, *, allow_background=False):
@@ -147,6 +164,11 @@ class ScrollCapture:
         self.viewport_edge_reused_rows = set()
         self.confirmed_repaint_rows = set()
         self.blank_source_advances = 0
+        self.repaint_last_probe = None
+        self.repaint_probe_repeats = 0
+        self.range_reconciliations = []
+        self.sparse_probes = {}
+        self.sparse_initial_seams = []
 
     @staticmethod
     def fold(rows):
@@ -230,7 +252,19 @@ class ScrollCapture:
         # Only established, unpainted empty lines may advance without text anchors.
         if (self.revision < 3 or self.last_range is None or first is None or last is None): return []
         advance = first-self.last_range[0]
-        if advance <= 0 or last-self.last_range[1] != advance: return []
+        end_advance = last-self.last_range[1]
+        if advance <= 0 or end_advance <= 0: return []
+        wrapped_transition = end_advance != advance
+        if wrapped_transition:
+            # A long source line can occupy two physical rows. Crossing its
+            # complete wrap removes two display rows but only one source row.
+            # Require established offsets and exact source extents on BOTH views.
+            before_fold, before_pending = self.fold(self.previous)
+            after_fold, after_pending = self.fold(current)
+            if (len(self.offsets)<2 or self.offsets[-1]!=self.offsets[-2]
+                    or before_pending or after_pending
+                    or len(before_fold)!=self.last_range[1]-self.last_range[0]+1
+                    or len(after_fold)!=last-first+1):return []
         if current == self.previous:
             # An established run of truly empty lines is still article content.
             # Painted blanks and repeated nonempty art do not take this path.
@@ -247,8 +281,49 @@ class ScrollCapture:
             removed=len(before)-overlap
             lines,pending=self.fold(self.previous[:removed])
             if not pending and len(lines)==advance and before[-overlap:]==after[:overlap]:
+                if wrapped_transition:
+                    suffix,unfinished=self.fold(current[overlap:])
+                    shared,incomplete=self.fold(current[:overlap])
+                    if (unfinished or incomplete or len(suffix)!=end_advance
+                            or not any(wrap_prefix(row) for row in self.previous[:removed])
+                            or not any(row[0].strip() for row in shared)):continue
                 candidates.append((overlap,0))
+        if wrapped_transition and len(candidates)==1:
+            self.range_reconciliations.append(dict(first=first,last=last,physical_prefix=len(before)-candidates[0][0],source_advance=advance,method='complete_wrap_crossing'))
         return candidates if len(candidates)==1 else []
+
+    def initial_sparse_seam(self, current, first, last):
+        """Two numbered movements corroborate one unique anchor near the start.
+
+        All overlapping glyphs and paint must agree. Unchanged/all-blank views,
+        wrapped ranges, changed anchors and unnumbered screens remain pending.
+        """
+        if (self.revision not in (1,2) or not self.last_range or first is None or last is None
+                or self.last_range[0] is None or self.last_range[1] is None):return []
+        advance=first-self.last_range[0]
+        if not 0<advance<len(self.previous)-1 or last-self.last_range[1]!=advance:return []
+        if (len(self.previous)!=self.last_range[1]-self.last_range[0]+1
+                or len(current)!=last-first+1 or current==self.previous
+                or any(wrap_prefix(r) for r in (*self.previous,*current))):return []
+        before=[painted_key(self.row_key(r)) for r in self.previous]
+        after=[painted_key(self.row_key(r)) for r in current]
+        size=len(before)-advance
+        if before[-size:]!=after[:size]:return []
+        anchors={r for r in after[:size] if r[0].strip()}
+        if len(anchors)!=1:return []
+        anchor=next(iter(anchors))
+        if before.count(anchor)!=1 or after.count(anchor)!=1:return []
+        # Both source labels and the unique anchor must move by the same amount.
+        if before.index(anchor)-after.index(anchor)!=advance:return []
+        key=(tuple(before),self.last_range,anchor)
+        votes=self.sparse_probes.setdefault(key,{})
+        for prior_first,prior in votes.items():
+            shift=first-prior_first
+            if shift>0 and shift<len(prior)-1 and prior[shift:]==after[:-shift]:
+                self.sparse_initial_seams.append(dict(first=first,last=last,prior_first=prior_first,overlap=size))
+                return [(size,0)]
+        votes[first]=after
+        return []
 
     def repair_observed_edges(self, current, first, last):
         # Require two distinct redraw positions plus unchanged neighbouring anchors.
@@ -346,16 +421,26 @@ class ScrollCapture:
         if self.previous is None or self.last_range is None or first is None:return []
         old=self.previous
         matches=[k for k in range(3,min(len(old),len(current))+1)
-                 if [r[0] for r in old[-k:]]==[r[0] for r in current[:k]]
-                 and len({r[0] for r in current[:k] if r[0].strip()})>=3]
+                 if [viewport_key(r)[0] for r in old[-k:]]==[viewport_key(r)[0] for r in current[:k]]
+                 and len({viewport_key(r)[0] for r in current[:k] if r[0].strip()})>=3]
         if len(matches)!=1:return []
-        k=matches[0];changes=[i for i in range(k) if painted_key(old[-k+i])!=painted_key(current[i])]
+        k=matches[0];changes=[i for i in range(k) if old[-k+i]!=current[i]]
         # Colors must be independently visible from the preceding source position.
-        anchors=overlap_candidates([painted_key(r) for r in shifted],[painted_key(r) for r in current])
+        anchors=overlap_candidates([viewport_key(r) for r in shifted],[viewport_key(r) for r in current])
         if len(anchors)!=1 or not changes or max(changes)>=anchors[0]:return []
         # A source shift must agree with the established physical/logical prefix.
         removed=len(old)-k;prefix,pending=self.fold(old[:removed])
-        if pending or first-self.last_range[0]!=len(prefix):return []
+        if pending:return []
+        if first-self.last_range[0]!=len(prefix):
+            # A wrapped/clipped first-range label can lag one source row.
+            # Require the end range, new logical suffix and established offset
+            # to independently corroborate the exact physical seam.
+            suffix,unfinished=self.fold(current[k:])
+            stable=len(self.offsets)>=2 and self.offsets[-1]==self.offsets[-2]
+            if (not stable or last is None or self.last_range[1] is None or unfinished
+                    or not suffix or last-self.last_range[1]!=len(suffix)
+                    or abs(first-self.last_range[0]-len(prefix))!=1):return []
+            self.range_reconciliations.append(dict(first=first,last=last,physical_prefix=len(prefix),source_advance=first-self.last_range[0]))
         repaired=[]
         for i in changes:
             absolute=len(self.rows)-k+i
@@ -400,6 +485,9 @@ class ScrollCapture:
         if self.first_failure is None:
             self.first_failure = snapshot
         self.last_failure = snapshot
+        probe=(first,last,current)
+        self.repaint_probe_repeats=self.repaint_probe_repeats+1 if probe==self.repaint_last_probe else 1
+        self.repaint_last_probe=probe
 
     def observe(self, styled, first, last, at_end, *, start_verified=False):
         self.result = None
@@ -434,6 +522,12 @@ class ScrollCapture:
             choices, resolved = self.resolve_ambiguity(choices, first)
             if not choices:
                 choices = self.confirmed_repaint_seam(current, first, last)
+            if not choices and self.repaint_probe_repeats>=2 and self.repaint_last_probe is not None:
+                prior_first,prior_last,prior_rows=self.repaint_last_probe
+                if first is not None and prior_first is not None and first>prior_first:
+                    if self.confirm_colored_repaint(current,prior_rows,first,last):choices=self.seam(current)
+            if not choices:
+                choices = self.initial_sparse_seam(current, first, last)
             if not choices:
                 choices = self.source_advance_seam(current, first, last)
                 resolved = bool(choices)
@@ -463,6 +557,8 @@ class ScrollCapture:
                 self.last_range = (first, last)
             self.revision += 1
         self.waiting = 0
+        self.repaint_probe_repeats=0
+        self.repaint_last_probe=None
         self.error = None
         folded, pending = self.fold(self.rows)
         difference = len(folded) - last if last is not None else None
@@ -526,5 +622,5 @@ class ScrollCapture:
                 'viewport_edge_reused_rows': sorted(self.viewport_edge_reused_rows),
                 'confirmed_repaint_rows': sorted(self.confirmed_repaint_rows),
                 'blank_source_advances': self.blank_source_advances,
-                'tail_repaint_rows':sorted(self.tail_repaint_rows),'dynamic_clock_values':sorted(self.dynamic_observations),
+                'sparse_initial_seams':list(self.sparse_initial_seams),'range_reconciliations':list(self.range_reconciliations),'tail_repaint_rows':sorted(self.tail_repaint_rows),'dynamic_clock_values':sorted(self.dynamic_observations),
                 'accepted_display_rows': self.rows if self.error and self.end is not None else None}

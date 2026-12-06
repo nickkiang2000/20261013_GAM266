@@ -148,6 +148,22 @@ class DigestTests(unittest.TestCase):
             self.assertIn('&lt;index&gt;',index);self.assertNotIn('id="view-default"',index)
             self.assertIn('返回精華區',next((Path(self.tmp)/'digest').glob('*.html')).read_text(encoding='utf-8'))
 
+
+    def test_title_only_empty_directory_title_uses_verified_index_display_without_changing_identity(self):
+        nodes=[node('1','index','Index'),node('2')];nodes[1]['title']=''
+        d.save_directory(self.db,'PTT2','NickBoy','',nodes)
+        nodes=d.entries(self.db,'PTT2','NickBoy');raw=nodes[1];d.mark_empty(self.db,'PTT2','NickBoy','2',raw['fingerprint'],'title-only')
+        content='序號 精華區主題\n1. ◎ Index\n2. ◇ Original note title'
+        post=dict(full_content=content,index_source='root_i',ansi_coverage={'total':3,'matched':3},ansi_diagnostics={'reached_end':True})
+        d.save_body(self.db,'PTT2','NickBoy',nodes[0],post)
+        self.assertEqual(d.reconcile_index_titles(self.db,'PTT2','NickBoy'),1)
+        current=d.entries(self.db,'PTT2','NickBoy')[1]
+        self.assertEqual((current['title'],current['fingerprint']),('',raw['fingerprint']))
+        self.assertEqual(current['display_title'],'Original note title');self.assertTrue(current['complete']);self.assertIsNone(d.body(self.db,'PTT2','NickBoy',current))
+        html=d.render_digest_browser(self.db,'PTT2','NickBoy');self.assertIn('Original note title',html);self.assertIn('僅標題，無正文',html)
+        post.pop('index_source');d.save_body(self.db,'PTT2','NickBoy',nodes[0],post);d.reconcile_index_titles(self.db,'PTT2','NickBoy')
+        self.assertEqual(d.entries(self.db,'PTT2','NickBoy')[1]['display_title'],'')
+
     def test_zero_start_index_is_read_once_and_verified(self):
         core=FakeCore();core.zero=True
         session=SimpleNamespace(connect_core=core,_enter=lambda b:None,cursor='>',_screen=lambda:core.screen)
@@ -598,9 +614,10 @@ class DigestNextVersionTests(unittest.TestCase):
                 return super().send(key,targets,**kwargs)
         core=SilentCore();core.nodes[''].append(node('4'))
         events=self.collect(core,['3','4'])
-        self.assertIn('3',[k['path'] for e,k in events if e=='digest_restricted'])
+        self.assertIn('3',[k['path'] for e,k in events if e=='digest_failed'])
+        self.assertFalse(any(e=='digest_restricted' and k['path']=='3' for e,k in events))
         self.assertIn('4',[k['path'] for e,k in events if e=='digest_saved'])
-        self.assertEqual(next(n for n in d.entries(self.db,'PTT2','NickBoy') if n['path']=='3')['status'],'restricted')
+        self.assertEqual(next(n for n in d.entries(self.db,'PTT2','NickBoy') if n['path']=='3')['status'],'failed')
 
     def test_unmarked_silent_failure_is_recorded_and_next_article_continues(self):
         class SilentCore(FakeCore):
@@ -1213,3 +1230,323 @@ class DigestV315Tests(unittest.TestCase):
             part=list(rows[offset:offset+23]);part[10-offset]=CapturedLine('unique 10',(('unique 10',()),));c.observe(part,offset+1,offset+23,False)
             if offset==3:self.assertEqual(c.error,'overlap_missing')
         self.assertIsNone(c.error);self.assertIn(11,c.edge_repaired_rows);self.assertEqual(c.rows[10][0],'unique 10 ')
+
+
+class DigestV3110Tests(unittest.TestCase):
+    setUp=DigestV312Tests.setUp
+    scrolling=DigestV312Tests.scrolling
+
+    def test_fixed_terminal_columns_split_touching_separator_and_editor(self):
+        from PyPtt import screens
+        heading='   編號   標  題                                        編  選       日  期     '
+        for ordinal in (4,8,16):
+            prefix=f'    {ordinal:3d}.  ◇ '
+            title='-'*(56-screens._cell_len(prefix)-2)+'…'
+            row=prefix+title+'jorabear     [06/20/13]'
+            text='\n'.join(['【精華文章】 Folder 看板《NickBoy》','[→]讀取資料 [/]搜尋 [i]目錄索引',heading,row,'精華管理 (←)離開 (h)說明'])
+            n=listing(text,'NickBoy','2-9-1-1-1')[0]
+            self.assertEqual((n['title'],n['editor']),(title,'jorabear'))
+            self.assertEqual(n['path'],'2-9-1-1-1-'+str(ordinal))
+
+    def test_legacy_separator_alias_preserves_body_and_raw_identity(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            d.schema(db);old=node('1',title='placeholder');old.update(title='',editor='-'*41+'…jorabear')
+            d.save_directory(db,'PTT2','NickBoy','',[old]);n=d.entries(db,'PTT2','NickBoy')[0]
+            raw=d.fingerprint(old);post=dict(full_content='nothing',ansi_coverage=dict(total=1,matched=1),ansi_diagnostics=dict(reached_end=True))
+            d.save_body(db,'PTT2','NickBoy',n,post)
+            n=d.entries(db,'PTT2','NickBoy')[0]
+            self.assertEqual((n['display_title'],n['display_editor']),('-'*41,'jorabear'))
+            self.assertEqual((n['title'],n['editor'],n['fingerprint']),('',old['editor'],raw))
+            html=d.render_digest_browser(db,'PTT2','NickBoy')
+            self.assertIn('-'*41,html);self.assertNotIn(old['editor'],html)
+            corrected=dict(old,title='-'*41+'…',editor='jorabear')
+            d.save_directory(db,'PTT2','NickBoy','',[corrected]);new=d.entries(db,'PTT2','NickBoy')[0]
+            self.assertEqual(new['status'],'saved');self.assertTrue(new['complete'])
+            self.assertEqual(d.body(db,'PTT2','NickBoy',new),post)
+            self.assertEqual(db.execute('select count(*) from digest_bodies').fetchone()[0],2)
+
+    def test_separator_recovery_does_not_guess_ordinary_or_changed_metadata(self):
+        for title,editor in [('Known','---jorabear'),('','ordinaryjorabear'),('','---中文')]:
+            self.assertEqual(d.display_fields(title,editor),(title,editor))
+        with closing(sqlite3.connect(':memory:')) as db:
+            d.schema(db);old=node('1');old.update(title='',editor='---jorabear');d.save_directory(db,'PTT2','NickBoy','',[old])
+            n=d.entries(db,'PTT2','NickBoy')[0]
+            d.save_body(db,'PTT2','NickBoy',n,dict(full_content='source',ansi_coverage=dict(total=1,matched=1),ansi_diagnostics=dict(reached_end=True)))
+            changed=dict(old,title='---',editor='jorabear',source_date='12/05/26')
+            d.save_directory(db,'PTT2','NickBoy','',[changed]);new=d.entries(db,'PTT2','NickBoy')[0]
+            self.assertIsNone(d.body(db,'PTT2','NickBoy',new));self.assertEqual(new['status'],'discovered')
+
+    def test_numbered_short_tail_requires_exact_source_rows_colors_and_extent(self):
+        from scroll_capture import ScrollCapture
+        from digest_session import numbered_tail_covered
+        c=ScrollCapture();c.rows=[('line '+str(i),()) for i in range(1,29)]+[('',()),('',())]
+        c.result=list(c.rows);c.end=30;c.expected_end_lines=30
+        status=dict(first=29,last=30,percent=100)
+        blank=[('',())]*23
+        self.assertTrue(numbered_tail_covered(c,(status,blank)))
+        self.assertFalse(numbered_tail_covered(c,(dict(status,percent=99),blank)))
+        self.assertFalse(numbered_tail_covered(c,(dict(status,last=31),blank)))
+        self.assertFalse(numbered_tail_covered(c,(status,[(' ',((' ',('b1',)),))]+blank[1:])))
+        self.assertFalse(numbered_tail_covered(c,(status,[('changed',())]+blank[1:])))
+        c.result=None;self.assertFalse(numbered_tail_covered(c,(status,blank)))
+
+    def test_end_single_line_and_all_blank_tail_have_connected_numbered_proof(self):
+        from ansi_capture import CapturedLine
+        from digest_session import HOME,END,PAGE_DOWN
+        for blank in (False,True):
+            t=DigestSession.__new__(DigestSession);t.stop=lambda:None;t.event=Mock();t.buffers={};t.board='NickBoy'
+            rows=[CapturedLine('source '+str(i),(('source '+str(i),()),)) for i in range(1,31)]
+            if blank:rows[-2:]=[CapturedLine('',())]*2
+            position=[0]
+            def load():
+                i=position[0];part=rows[i:i+23];last=min(i+23,30)
+                footer=f'瀏覽 第 {1 if i<7 else 2}/2 頁 ({100 if last==30 else 50}%) 目前顯示: 第 {i+1}~{last} 行 (←)離開'
+                t.packed=part+[CapturedLine('',())]*(23-len(part))+[CapturedLine(footer,((footer,()),))];t.screen='\n'.join(map(str,t.packed))
+            def send(key,accept):
+                if key==HOME+command.refresh:position[0]=0
+                elif key==END+command.refresh:position[0]=29
+                elif key==command.up:position[0]=max(0,position[0]-1)
+                elif key==command.down:position[0]=min(29,position[0]+1)
+                elif key==PAGE_DOWN:position[0]=min(7,position[0]+21)
+                elif key!=command.refresh:raise AssertionError(repr(key))
+                load();self.assertTrue(accept(t.screen))
+            t.send=send;load();post=t.read_scrolling(node('2-1'))
+            self.assertEqual(post['full_content'],'\n'.join(map(str,rows)))
+
+    def test_stationary_page_bridge_uses_small_step_and_keeps_all_rows(self):
+        from ansi_capture import CapturedLine
+        from digest_session import HOME,END,PAGE_DOWN
+        t=DigestSession.__new__(DigestSession);t.stop=lambda:None;t.event=Mock();t.buffers={};t.board='NickBoy'
+        rows=[CapturedLine('unique '+str(i),(('unique '+str(i),()),)) for i in range(50)]
+        position=[0];keys=[];silences=[2]
+        def load():
+            i=position[0];footer=f'瀏覽 第 {1 if i<22 else 2}/3 頁 ({100 if i==27 else 10+i}%) 目前顯示: 第 {i+1}~{i+23} 行 (←)離開'
+            t.packed=rows[i:i+23]+[CapturedLine(footer,((footer,()),))];t.screen='\n'.join(map(str,t.packed))
+        def send(key,accept):
+            keys.append(key)
+            if key==HOME+command.refresh:position[0]=0
+            elif key==END+command.refresh:position[0]=27
+            elif key==PAGE_DOWN:pass
+            elif key==command.down:
+                if silences[0]:silences[0]-=1
+                else:position[0]=min(27,position[0]+1)
+            elif key==command.up:position[0]=max(0,position[0]-1)
+            elif key!=command.refresh:raise AssertionError(repr(key))
+            load();self.assertTrue(accept(t.screen))
+        t.send=send;load();post=t.read_scrolling(node('2-1'))
+        self.assertEqual(post['full_content'],'\n'.join(map(str,rows)))
+        self.assertTrue(any(c.args[0]=='digest_stationary_retry' for c in t.event.call_args_list))
+        self.assertLess(len(keys),100)
+
+    def test_persistent_stall_stops_with_bounded_commands(self):
+        from digest_session import HOME
+        t,rows,keys=self.scrolling(first_personal=True);base=t.send
+        def send(key,accept):
+            if key==command.down:keys.append(key);return t.screen
+            return base(key,accept)
+        t.send=send
+        with self.assertRaisesRegex(ValueError,'讀取未前進'):t.read_scrolling(node('2-1'))
+        self.assertEqual(keys.count(command.down),3)
+
+    def test_completed_body_survives_relocatable_return_failure(self):
+        t=DigestSession.__new__(DigestSession);t.event=Mock();t.read_pass=Mock(return_value=dict(full_content='source',ansi_diagnostics=dict(reached_end=True)))
+        t.back=Mock(side_effect=BoardNavigationError('return repaint'));t.relocate=Mock()
+        post=t.read(node('2-1'),'parent')
+        self.assertEqual(post['full_content'],'source');t.read_pass.assert_called_once();t.relocate.assert_called_once_with('2')
+
+
+class DigestV3111Tests(unittest.TestCase):
+    setUp=DigestV312Tests.setUp
+
+    def test_parent_metadata_change_keeps_descendants_and_saved_bodies(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            d.schema(db);d.save_directory(db,'PTT2','NickBoy','',[node('1','directory','Old parent')]);d.save_directory(db,'PTT2','NickBoy','1',[node('1-1')])
+            child=d.entries(db,'PTT2','NickBoy')[1];post=dict(full_content='verified source',ansi_coverage=dict(total=1,matched=1),ansi_diagnostics=dict(reached_end=True));d.save_body(db,'PTT2','NickBoy',child,post)
+            d.save_directory(db,'PTT2','NickBoy','',[node('1','directory','Changed parent…')])
+            nodes=d.entries(db,'PTT2','NickBoy');self.assertEqual(len(nodes),2);self.assertFalse(nodes[0]['complete']);self.assertEqual(d.body(db,'PTT2','NickBoy',nodes[1]),post)
+            self.assertEqual(db.execute("select complete from digest_directories where path='1'").fetchone()[0],0)
+            d.save_directory(db,'PTT2','NickBoy','1',[])
+            self.assertEqual(len(d.entries(db,'PTT2','NickBoy')),1)
+            self.assertEqual(db.execute('select count(*) from digest_bodies').fetchone()[0],1)
+
+    def test_reinventory_relinks_only_exact_retained_body_fingerprint(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            d.schema(db);d.save_directory(db,'PTT2','NickBoy','',[node('1')]);n=d.entries(db,'PTT2','NickBoy')[0]
+            post=dict(full_content='source',ansi_coverage=dict(total=1,matched=1),ansi_diagnostics=dict(reached_end=True));d.save_body(db,'PTT2','NickBoy',n,post)
+            db.execute('delete from digest_entries');d.save_directory(db,'PTT2','NickBoy','',[node('1')]);self.assertTrue(d.entries(db,'PTT2','NickBoy')[0]['complete'])
+            db.execute('delete from digest_entries');d.save_directory(db,'PTT2','NickBoy','',[node('1',title='Other source')]);self.assertFalse(d.entries(db,'PTT2','NickBoy')[0]['complete'])
+
+    def test_clipped_heading_round_trip_then_downloads_and_preserves_raw_label(self):
+        class ClippedCore(FakeCore):
+            def __init__(self):
+                super().__init__();self.nodes[''][1]['title']='Folder abcdefgh…';self.screen=self.render()
+            def render(self):
+                text=super().render()
+                return text.replace('Folder 看板','Folder abcdefghijklmnop 看板') if self.parent=='2' and not self.article else text
+        core=ClippedCore();session=SimpleNamespace(connect_core=core,_enter=lambda b:None,cursor='>',_screen=lambda:core.screen);events=[]
+        with closing(sqlite3.connect(':memory:')) as db:
+            collect(session,db,'PTT2','NickBoy',['2-1'],True,lambda:None,lambda e,**k:events.append((e,k)))
+            nodes={n['path']:n for n in d.entries(db,'PTT2','NickBoy')};self.assertEqual(nodes['2-1']['status'],'saved');self.assertEqual(nodes['2']['title'],'Folder abcdefgh…');self.assertEqual(nodes['2']['display_title'],'Folder abcdefgh')
+            self.assertTrue(any(e=='digest_directory_identity_verified' for e,k in events))
+
+    def test_wrong_folder_is_not_accepted_and_requested_target_is_reported(self):
+        class WrongCore(FakeCore):
+            def __init__(self):super().__init__();self.nodes[''][1]['title']='Expected abcdefgh…';self.nodes[''].append(node('4'));self.screen=self.render()
+        core=WrongCore();session=SimpleNamespace(connect_core=core,_enter=lambda b:None,cursor='>',_screen=lambda:core.screen);events=[]
+        with closing(sqlite3.connect(':memory:')) as db:
+            collect(session,db,'PTT2','NickBoy',['2-1','4'],True,lambda:None,lambda e,**k:events.append((e,k)))
+            failures=[k for e,k in events if e=='digest_failed'];self.assertEqual(failures[0]['path'],'2');self.assertEqual(failures[0]['requested_targets'],['2-1']);self.assertEqual(failures[0]['stage'],'directory_navigation')
+            self.assertTrue(any(e=='digest_saved' and k['path']=='4' for e,k in events))
+            self.assertFalse(any(e=='digest_restricted' and k['path']=='2' for e,k in events))
+
+    def test_heading_prefix_requires_explicit_clipping_and_expected_board(self):
+        from digest_session import folder_title_matches
+        label=node('2','directory','Folder abcdefgh…')
+        self.assertTrue(folder_title_matches(label,listing_screen([],title='Folder abcdefghijklmnop'),'NickBoy'))
+        self.assertFalse(folder_title_matches(label,listing_screen([],title='Other abcdefghijklmnop'),'NickBoy'))
+        self.assertFalse(folder_title_matches(dict(label,title='Folder abcdefgh'),listing_screen([],title='Folder abcdefghijklmnop'),'NickBoy'))
+        self.assertFalse(folder_title_matches(label,listing_screen([],title='Folder abcdefghijklmnop').replace('看板《NickBoy》','看板《Other》'),'NickBoy'))
+
+    def test_only_proven_station_clipping_is_hidden(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            d.schema(db);d.save_directory(db,'PTT2','NickBoy','',[node('1',title='Real title…'),node('2',title='-'*41+'…')]);n=d.entries(db,'PTT2','NickBoy')[0]
+            self.assertEqual(n['display_title'],'Real title…');self.assertFalse(d.confirm_title_clip(db,'PTT2','NickBoy',n,'Real title…'))
+            self.assertFalse(d.confirm_title_clip(db,'PTT2','NickBoy',n,'Different title'))
+            self.assertTrue(d.confirm_title_clip(db,'PTT2','NickBoy',n,'Real title longer than listing'))
+            labels=d.entries(db,'PTT2','NickBoy');self.assertEqual(labels[0]['display_title'],'Real title');self.assertEqual(labels[0]['title'],'Real title…');self.assertEqual(labels[1]['display_title'],'-'*41)
+            d.save_directory(db,'PTT2','NickBoy','',[node('1',title='Changed title…')]);self.assertEqual(d.entries(db,'PTT2','NickBoy')[0]['display_title'],'Changed title…')
+
+    def test_explicit_animation_prompt_is_declined_before_static_body(self):
+        class AnimationCore(FakeCore):
+            def __init__(self):super().__init__();self.prompting=False;self.prompt_count=0
+            def send(self,key,targets,**kwargs):
+                if key==command.right and self.parent=='2' and not self.article:
+                    self.prompting=True;self.prompt_count+=1
+                    return self.wire('★ 這份文件是可播放的文字動畫，要開始播放嗎？ (y/N)',targets)
+                if key=='n' and self.prompting:
+                    self.prompting=False;return super().send(command.right,targets,**kwargs)
+                return super().send(key,targets,**kwargs)
+        core=AnimationCore();session=SimpleNamespace(connect_core=core,_enter=lambda b:None,cursor='>',_screen=lambda:core.screen);events=[]
+        with closing(sqlite3.connect(':memory:')) as db:
+            collect(session,db,'PTT2','NickBoy',['2-1'],True,lambda:None,lambda e,**k:events.append((e,k)))
+            self.assertEqual(next(n for n in d.entries(db,'PTT2','NickBoy') if n['path']=='2-1')['status'],'saved');self.assertEqual(core.prompt_count,1)
+            self.assertTrue(any(e=='digest_animation_declined' for e,k in events))
+
+    def test_animation_recognition_excludes_login_and_arbitrary_question(self):
+        from board_session import animation_notice
+        prompt='★ 這份文件是可播放的文字動畫，要開始播放嗎？'
+        self.assertTrue(animation_notice(prompt));self.assertFalse(animation_notice('請輸入密碼：\n'+prompt));self.assertFalse(animation_notice('要播放嗎？'))
+
+
+class DigestV3112Tests(unittest.TestCase):
+    setUp=DigestV312Tests.setUp
+    def post(self,text='retained source'):
+        return dict(title='retained title',full_content=text,ansi_lines={'0':[[text,['f7']]]},ansi_coverage=dict(total=1,matched=1),ansi_diagnostics=dict(reached_end=True))
+    def test_offline_refresh_restores_orphan_without_network_or_body_changes(self):
+        import app
+        with closing(app.database(Path(self.tmp))) as db:
+            d.schema(db);n=node('7-2-1');fp=d.fingerprint(n);post=self.post()
+            db.execute('INSERT INTO digest_bodies VALUES(?,?,?,?,?)',('PTT2','NickBoy',n['path'],fp,json.dumps(post,ensure_ascii=False)));db.commit()
+            before=db.execute('select * from digest_bodies').fetchall()
+            with patch('socket.create_connection',side_effect=AssertionError('network forbidden')):
+                stats=d.refresh_offline(db,Path(self.tmp),'PTT2','NickBoy')
+            nodes={n['path']:n for n in d.entries(db,'PTT2','NickBoy')}
+            self.assertEqual(stats['offline_restoration']['restored_articles'],1);self.assertEqual(stats['offline_restoration']['restored_directories'],2)
+            self.assertEqual(nodes['7-2-1']['fingerprint'],fp);self.assertTrue(nodes['7-2-1']['recovered_locally']);self.assertFalse(nodes['7-2']['complete'])
+            self.assertEqual(nodes['7-2']['title'],'〔目錄名稱待核對〕');self.assertEqual(db.execute('select * from digest_bodies').fetchall(),before)
+            self.assertTrue((Path(self.tmp)/'digest'/d.article_name('PTT2','NickBoy',nodes['7-2-1'])).is_file())
+            again=d.refresh_offline(db,Path(self.tmp),'PTT2','NickBoy');self.assertEqual(again['offline_restoration']['restored_articles'],0)
+            self.assertEqual(db.execute('select * from digest_bodies').fetchall(),before)
+    def test_mismatched_old_version_is_readable_but_not_online_cache_hit(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            d.schema(db);d.save_directory(db,'PTT2','NickBoy','',[node('1',title='old metadata')]);n=d.entries(db,'PTT2','NickBoy')[0];oldfp=n['fingerprint'];post=self.post();d.save_body(db,'PTT2','NickBoy',n,post)
+            d.save_directory(db,'PTT2','NickBoy','',[node('1',title='new metadata')]);current=d.entries(db,'PTT2','NickBoy')[0];newfp=current['fingerprint'];d.restore_retained(db,'PTT2','NickBoy')
+            current=d.entries(db,'PTT2','NickBoy')[0];self.assertEqual(current['fingerprint'],newfp);self.assertNotEqual(oldfp,newfp);self.assertFalse(current['complete'])
+            self.assertIsNone(d.body(db,'PTT2','NickBoy',current));self.assertEqual(d.offline_body(db,'PTT2','NickBoy',current),post)
+            self.assertIn('離線版本',d.render_digest_browser(db,'PTT2','NickBoy'))
+    def test_distinct_versions_all_remain_readable_without_guessing_latest(self):
+        import app
+        with closing(app.database(Path(self.tmp))) as db:
+            d.schema(db)
+            for fp,text in [('a'*64,'version alpha'),('b'*64,'version beta')]:db.execute('INSERT INTO digest_bodies VALUES(?,?,?,?,?)',('PTT2','NickBoy','2-1',fp,json.dumps(self.post(text))))
+            db.commit();stats=d.refresh_offline(db,Path(self.tmp),'PTT2','NickBoy');n=next(n for n in d.entries(db,'PTT2','NickBoy') if n['path']=='2-1')
+            self.assertEqual(stats['offline_restoration']['version_conflicts'],1);self.assertIsNone(d.offline_body(db,'PTT2','NickBoy',n))
+            page=(Path(self.tmp)/'digest'/d.offline_name('PTT2','NickBoy',n)).read_text(encoding='utf-8');self.assertIn('保留版本 1',page);self.assertIn('保留版本 2',page)
+            text=''.join(p.read_text(encoding='utf-8') for p in (Path(self.tmp)/'digest').glob('*.html'));self.assertIn('version alpha',text);self.assertIn('version beta',text)
+            self.assertEqual(db.execute('select count(*) from digest_bodies').fetchone()[0],2)
+    def test_invalid_or_foreign_versions_do_not_become_verified_restorations(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            d.schema(db)
+            db.execute('INSERT INTO digest_bodies VALUES(?,?,?,?,?)',('PTT2','Other','7-1','x',json.dumps(self.post())))
+            bad=dict(self.post(),ansi_diagnostics=dict(reached_end=False))
+            db.execute('INSERT INTO digest_bodies VALUES(?,?,?,?,?)',('PTT2','NickBoy','7-1','y',json.dumps(bad)));db.commit()
+            stats=d.restore_retained(db,'PTT2','NickBoy');self.assertEqual(stats['invalid_versions'],1);self.assertEqual(d.entries(db,'PTT2','NickBoy'),[])
+    def test_confirmed_title_only_record_recovers_with_explicit_missing_title_label(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            d.schema(db);db.execute('INSERT INTO digest_annotations VALUES(?,?,?,?,?)',('PTT2','NickBoy','7-1','c'*64,'confirmed empty'));db.commit()
+            stats=d.restore_retained(db,'PTT2','NickBoy');n=next(n for n in d.entries(db,'PTT2','NickBoy') if n['path']=='7-1')
+            self.assertEqual(stats['restored_title_only'],1);self.assertEqual(n['status'],'empty');self.assertIn('原標題待核對',n['title']);self.assertEqual(n['fingerprint'],'c'*64)
+    def test_silent_marker_denial_is_reclassified_but_explicit_denial_is_preserved(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            d.schema(db);d.save_directory(db,'PTT2','NickBoy','',[node('1',marker=')'),node('2',marker='X')])
+            d.status(db,'PTT2','NickBoy','1','restricted','目前帳號無法進入受限項目；已確認仍停在原目錄')
+            d.status(db,'PTT2','NickBoy','2','restricted','目前登入帳號無權限：站方明確拒絕')
+            d.restore_retained(db,'PTT2','NickBoy');nodes=d.entries(db,'PTT2','NickBoy')
+            self.assertEqual(nodes[0]['status'],'discovered');self.assertEqual(nodes[0]['marker'],')');self.assertEqual(nodes[1]['status'],'restricted')
+    def test_user_confirmation_is_applied_only_by_managed_refresh_and_identity(self):
+        import app
+        with closing(app.database(Path(self.tmp))) as db:
+            d.schema(db);d.save_directory(db,'PTT2','NickBoy','',[node('1',marker=')')]);n=d.entries(db,'PTT2','NickBoy')[0]
+            file=Path(self.tmp)/'confirmations.json';file.write_text(json.dumps([dict(site='PTT2',board='NickBoy',path='1',fingerprint=n['fingerprint'],folder=self.tmp)]),encoding='utf-8')
+            with patch.object(d,'CONFIRMATIONS_FILE',file):d.refresh_offline(db,Path(self.tmp),'PTT2','NickBoy')
+            self.assertEqual(d.entries(db,'PTT2','NickBoy')[0]['status'],'empty')
+            d.save_directory(db,'PTT2','NickBoy','',[node('1',title='changed source',marker=')')])
+            with patch.object(d,'CONFIRMATIONS_FILE',file):d.refresh_offline(db,Path(self.tmp),'PTT2','NickBoy')
+            self.assertNotEqual(d.entries(db,'PTT2','NickBoy')[0]['status'],'empty')
+
+
+class IndexSnapshotV312Tests(unittest.TestCase):
+ def test_index_date_only_change_keeps_verified_i_snapshot_bytes(self):
+  with closing(sqlite3.connect(':memory:')) as db:
+   d.schema(db);before=node('1','index');d.save_directory(db,'PTT2','NickBoy','',[before]);n=d.entries(db,'PTT2','NickBoy')[0]
+   post=dict(full_content='verified index snapshot',index_source='root_i',ansi_coverage=dict(total=1,matched=1),ansi_diagnostics=dict(reached_end=True));d.save_body(db,'PTT2','NickBoy',n,post)
+   d.save_directory(db,'PTT2','NickBoy','',[dict(before,source_date='12/06/26')]);n=d.entries(db,'PTT2','NickBoy')[0]
+   self.assertTrue(n['complete']);self.assertEqual(d.body(db,'PTT2','NickBoy',n),post)
+ def test_ordinary_article_date_change_does_not_claim_same_version(self):
+  with closing(sqlite3.connect(':memory:')) as db:
+   d.schema(db);before=node('1');d.save_directory(db,'PTT2','NickBoy','',[before]);n=d.entries(db,'PTT2','NickBoy')[0]
+   d.save_body(db,'PTT2','NickBoy',n,dict(full_content='source',ansi_coverage=dict(total=1,matched=1),ansi_diagnostics=dict(reached_end=True)))
+   d.save_directory(db,'PTT2','NickBoy','',[dict(before,source_date='12/06/26')]);n=d.entries(db,'PTT2','NickBoy')[0];self.assertFalse(n['complete']);self.assertIsNone(d.body(db,'PTT2','NickBoy',n))
+
+
+class RecoveryConflictsV312Tests(unittest.TestCase):
+ def test_orphan_confirmation_cannot_override_existing_body_read_evidence(self):
+  with closing(sqlite3.connect(':memory:')) as db:
+   d.schema(db);db.execute('INSERT INTO digest_annotations VALUES(?,?,?,?,?)',('PTT2','NickBoy','7-1','a'*64,'old confirmation'));db.execute('INSERT INTO digest_read_evidence VALUES(?,?,?,?,?)',('PTT2','NickBoy','7-1','a'*64,1));db.commit()
+   result=d.restore_retained(db,'PTT2','NickBoy');n=next(n for n in d.entries(db,'PTT2','NickBoy') if n['path']=='7-1')
+   self.assertEqual(n['status'],'failed');self.assertFalse(n['complete']);self.assertEqual(result['confirmation_conflicts'],1)
+
+
+class DirectoryFinalizationV313Tests(unittest.TestCase):
+    def database(self):
+        db=sqlite3.connect(':memory:');self.addCleanup(db.close);d.schema(db);return db
+    def test_managed_refresh_finalizes_scan_and_children_without_rewriting_body(self):
+        db=self.database();root=node('1','directory');child=node('1-1')
+        d.save_directory(db,'PTT2','NickBoy','',[root]);d.save_directory(db,'PTT2','NickBoy','1',[child])
+        d.save_body(db,'PTT2','NickBoy',dict(child,fingerprint=d.fingerprint(child)),dict(full_content='kept',ansi_coverage={'total':1,'matched':1},ansi_diagnostics={'reached_end':True}))
+        before=db.execute('SELECT * FROM digest_bodies').fetchall()
+        with tempfile.TemporaryDirectory() as tmp,patch('archive.export_html',return_value=0):result=d.refresh_offline(db,Path(tmp),'PTT2','NickBoy')
+        self.assertEqual(result['offline_restoration']['finalized_directories'],['1'])
+        self.assertEqual(d.entries(db,'PTT2','NickBoy')[0]['status'],'listed')
+        self.assertEqual(db.execute('SELECT * FROM digest_bodies').fetchall(),before)
+    def test_missing_scan_invalidated_scan_or_missing_body_never_promotes(self):
+        for state in ('missing_scan','invalidated_scan','missing_body','failed'):
+            db=self.database();d.save_directory(db,'PTT2','NickBoy','',[node('1','directory')]);d.save_directory(db,'PTT2','NickBoy','1',[node('1-1')])
+            if state=='missing_scan':db.execute("DELETE FROM digest_directories WHERE path='1'")
+            if state=='invalidated_scan':db.execute("UPDATE digest_directories SET complete=0 WHERE path='1'")
+            if state=='failed':d.status(db,'PTT2','NickBoy','1','failed','explicit navigation failure')
+            self.assertEqual(d.reconcile_directory_completion(db,'PTT2','NickBoy'),[])
+    def test_verified_empty_directory_can_finalize_without_creating_article(self):
+        db=self.database();d.save_directory(db,'PTT2','NickBoy','',[node('1','directory')]);d.save_directory(db,'PTT2','NickBoy','1',[])
+        self.assertEqual(d.reconcile_directory_completion(db,'PTT2','NickBoy'),['1'])
+        self.assertTrue(d.entries(db,'PTT2','NickBoy')[0]['complete']);self.assertEqual(db.execute('SELECT count(*) FROM digest_bodies').fetchone()[0],0)

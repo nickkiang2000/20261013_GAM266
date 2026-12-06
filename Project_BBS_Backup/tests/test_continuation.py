@@ -92,3 +92,61 @@ class ContinuationTests(unittest.TestCase):
   with self.assertRaises(ValueError):digest_jobs.handle(app,request,data)
 
 if __name__=='__main__':unittest.main()
+
+
+class ScopedContinuationV312Tests(unittest.TestCase):
+ def test_root_index_date_and_unrelated_folder_change_do_not_block_seven(self):
+  with closing(sqlite3.connect(':memory:')) as db:
+   cursor=continuation.Cursor(db,'PTT2','NickBoy','digest',dict(paths=['7']))
+   roots=[node('1','index'),node('6','directory'),node('7','directory')];cursor.check_directory('',roots)
+   changed=[dict(roots[0],source_date='12/06/26'),dict(roots[1],title='Other branch changed'),roots[2]]
+   cursor.check_directory('',changed)
+   self.assertEqual(cursor.progress,dict(position=0))
+   with self.assertRaisesRegex(ValueError,'7'):cursor.check_directory('',[changed[0],changed[1],dict(roots[2],title='Actually different seven')])
+ def test_all_scope_ignores_only_index_date_not_real_article_change(self):
+  with closing(sqlite3.connect(':memory:')) as db:
+   cursor=continuation.Cursor(db,'PTT2','NickBoy','digest',dict(paths=[]));roots=[node('1','index'),node('2')];cursor.check_directory('',roots)
+   cursor.check_directory('',[dict(roots[0],source_date='12/06/26'),roots[1]])
+   with self.assertRaises(ValueError):cursor.check_directory('',[dict(roots[0],source_date='12/06/26'),dict(roots[1],source_date='12/06/26')])
+ def test_legacy_snapshot_is_upgraded_only_from_matching_cached_inventory(self):
+  with closing(sqlite3.connect(':memory:')) as db:
+   store.schema(db);roots=[node('1','index')]+[node(str(i),'directory') for i in range(2,8)];store.save_directory(db,'PTT2','NickBoy','',roots)
+   cursor=continuation.Cursor(db,'PTT2','NickBoy','digest',dict(paths=['7']));cursor.check_directory('',roots)
+   db.execute('DELETE FROM continuation_snapshots');db.commit()
+   resumed=continuation.Cursor(db,'PTT2','NickBoy','digest',task_id=cursor.id)
+   resumed.check_directory('',[dict(n,source_date='12/06/26') if n['kind']=='index' else n for n in roots])
+   self.assertEqual(db.execute('select count(*) from continuation_snapshots').fetchone()[0],1)
+ def test_missing_original_snapshot_does_not_disable_identity_checks(self):
+  with closing(sqlite3.connect(':memory:')) as db:
+   cursor=continuation.Cursor(db,'PTT2','NickBoy','digest',dict(paths=['7']));cursor.check_directory('',[node('7','directory')]);db.execute('DELETE FROM continuation_snapshots');db.commit()
+   with self.assertRaisesRegex(ValueError,'缺少原始'):cursor.check_directory('',[node('7','directory',title='different')])
+
+
+class OfflineLegacyCursorV312Tests(unittest.TestCase):
+ def test_offline_restoration_does_not_poison_legacy_directory_snapshot(self):
+  with closing(sqlite3.connect(':memory:')) as db:
+   store.schema(db);roots=[node(str(i),'directory') for i in range(1,8)];store.save_directory(db,'PTT2','NickBoy','',roots);children=[node('7-1')];store.save_directory(db,'PTT2','NickBoy','7',children)
+   cursor=continuation.Cursor(db,'PTT2','NickBoy','digest',dict(paths=['7']));cursor.check_directory('7',children)
+   db.execute('DELETE FROM continuation_snapshots');post=dict(full_content='old source',ansi_coverage=dict(total=1,matched=1),ansi_diagnostics=dict(reached_end=True))
+   db.execute('INSERT INTO digest_bodies VALUES(?,?,?,?,?)',('PTT2','NickBoy','7-2','a'*64,json.dumps(post)));db.commit();store.restore_retained(db,'PTT2','NickBoy')
+   resumed=continuation.Cursor(db,'PTT2','NickBoy','digest',task_id=cursor.id);resumed.check_directory('7',children)
+   with self.assertRaises(ValueError):resumed.check_directory('7',[node('7-1',title='different online source')])
+
+
+class DirectoryReturnStateV313Tests(unittest.TestCase):
+ transport=ContinuationTests.transport
+ def test_completed_folder_status_precedes_network_return_and_resume_skips_it(self):
+  db=sqlite3.connect(':memory:');self.addCleanup(db.close);store.schema(db)
+  roots=[node('1','directory')];child=[node('1-1')];cursor=continuation.Cursor(db,'PTT2','NickBoy','digest',dict(paths=['1']))
+  t=self.transport(roots);t.scan.side_effect=lambda parent:child if parent else roots
+  t.open.side_effect=lambda n:('directory','') if n['kind']=='directory' else ('article','')
+  def cut(title):
+   self.assertEqual(store.entries(db,'PTT2','NickBoy')[0]['status'],'listed')
+   raise ConnectionError('cut after subtree complete')
+  t.back.side_effect=cut
+  with patch('digest_session.DigestSession',return_value=t),self.assertRaises(ConnectionError):collect(Mock(),db,'PTT2','NickBoy',['1'],True,lambda:None,lambda *a,**k:None,cursor=cursor)
+  self.assertIn('1',cursor.items)
+  store.status(db,'PTT2','NickBoy','1','discovered')
+  fresh=self.transport(roots);resumed=continuation.Cursor(db,'PTT2','NickBoy','digest',task_id=cursor.id)
+  with patch('digest_session.DigestSession',return_value=fresh):collect(Mock(),db,'PTT2','NickBoy',['1'],True,lambda:None,lambda *a,**k:None,cursor=resumed)
+  fresh.open.assert_not_called();self.assertEqual(store.entries(db,'PTT2','NickBoy')[0]['status'],'listed')

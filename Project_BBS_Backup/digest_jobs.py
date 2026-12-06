@@ -29,7 +29,7 @@ def handle(app,request,data):
                 if not node or node['kind']!='article' or node['fingerprint']!=data.get('fingerprint') or store.read_started(db,site,board,node):raise ValueError('項目已變更或曾取得正文，不能確認為僅標題')
             app.STATE.update(running=True,operation='digest',content_kind='digest_refresh',phase='prepare',message='正在以離線內容重整確認僅標題項目…',
                 folder=str(folder),result=None,task_id=secrets.token_urlsafe(12),issues=[],saved=0,updated=0,unresolved=0,unavailable=0,
-                index_path=None,index_url=None,log_path=None,digest_progress={},digest_last_failed_path=None,digest_last_failed_reason=None)
+                index_path=None,index_url=None,log_path=None,digest_progress={},digest_last_failed_path=None,digest_last_failed_reason=None,digest_last_failed_targets=[])
             app.STOP.clear()
             threading.Thread(target=app.export_existing,args=(folder,'digest',site,board),kwargs=dict(confirmations=[(node['path'],node['fingerprint'])]),daemon=True).start()
         return request.reply(202,json.dumps(dict(message='已啟動離線內容重整，完成後自動更新僅標題狀態')))
@@ -59,7 +59,7 @@ def handle(app,request,data):
         if app.STATE['running']:return request.reply(409,json.dumps(dict(error='請等目前工作完成')))
         if app.active_rate_limits(from_disk=True).get(site):return request.reply(429,json.dumps(dict(error='站方限速仍生效，請稍後再試')))
         app.STATE.update(running=True,operation='digest',content_kind='digest',phase='prepare',message='正在啟動精華區備份…',
-            digest_action=data.get('action'),digest_last_failed_path=None,digest_last_failed_reason=None,result=None,folder=str(folder),task_id=secrets.token_urlsafe(12),saved=0,skipped=0,reused_local=0,
+            digest_action=data.get('action'),digest_last_failed_path=None,digest_last_failed_reason=None,digest_last_failed_targets=[],result=None,folder=str(folder),task_id=secrets.token_urlsafe(12),saved=0,skipped=0,reused_local=0,
             unresolved=0,unavailable=0,scanned=0,batch_total=0,digest_nodes=[],digest_revision=0,digest_context=dict(site=site,board=board,folder=data['folder']),digest_progress={},
             index_path=None,index_url=None,elapsed=0,issues=[],log_path=None,updated=0,exported=0,export_total=0,html_written=0,board_info_error=None,entrance_status=None,wait_until=None,wait_kind=None)
         app.STATE.update(export_stage='prepare',export_stage_started=time.monotonic(),export_timings={},digest_exported=0,digest_export_total=0,portal_warning=None)
@@ -100,7 +100,8 @@ def work(app,config):
         elif name in ('digest_failed','digest_restricted','digest_deferred'):
             if name=='digest_restricted':app.STATE['unavailable']=app.STATE.get('unavailable',0)+1
             else:
-                app.STATE['unresolved']+=1;app.STATE['digest_last_failed_path']=path;app.STATE['digest_last_failed_reason']=details.get('reason','')
+                app.STATE['unresolved']+=1;app.STATE['digest_last_failed_path']=path;app.STATE['digest_last_failed_reason']=details.get('reason','');app.STATE['digest_last_failed_targets']=details.get('requested_targets') or [path]
+                if details.get('stage')=='directory_navigation':app.STATE['message']='目錄 '+path+' 定位未通過；尚未抵達指定文章：'+', '.join(details.get('requested_targets') or [])
             app.STATE['issues'].append(dict(index=path,stage='精華區',message=details.get('reason','')))
         if db and name in ('digest_directory','digest_root_verified','digest_saved','digest_empty','digest_failed','digest_restricted','digest_index_skeleton','digest_deferred','digest_export','digest_reused'):
             nodes=store.entries(db,site,board);app.STATE['digest_nodes']=nodes;app.STATE['digest_revision']=app.STATE.get('digest_revision',0)+1
@@ -168,4 +169,4 @@ def work(app,config):
                 if job:job.error('digest_export',exc)
         if db:db.close()
         app.STATE.update(running=False,phase='done',result=result,elapsed=round(time.monotonic()-started))
-        if job:job.event('finish',result=result,elapsed=app.STATE['elapsed'],digest_progress=app.STATE.get('digest_progress'),saved=app.STATE['saved'],unresolved=app.STATE['unresolved'],last_failed_path=app.STATE.get('digest_last_failed_path'),last_failed_reason=app.STATE.get('digest_last_failed_reason'))
+        if job:job.event('finish',result=result,elapsed=app.STATE['elapsed'],digest_progress=app.STATE.get('digest_progress'),saved=app.STATE['saved'],unresolved=app.STATE['unresolved'],last_failed_path=app.STATE.get('digest_last_failed_path'),last_failed_reason=app.STATE.get('digest_last_failed_reason'),last_failed_targets=app.STATE.get('digest_last_failed_targets'))

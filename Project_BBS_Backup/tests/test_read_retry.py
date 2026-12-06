@@ -183,3 +183,88 @@ class ModernQueryTests(unittest.TestCase):
         with patch.object(session,'_return_to_list') as close:
             session._prepare_query_article();session._send(command.enter*2,[connect_core.TargetUnit(screens.Target.PostEnd)])
         close.assert_not_called();self.assertEqual(session.send.call_args.args[0],command.enter*2)
+
+
+class SharedBoardReaderV313Tests(unittest.TestCase):
+    def fixture(self):
+        core=SimpleNamespace(_decode_screen=Mock(),send=Mock(),config=SimpleNamespace(screen_height=100),_stream_screen=Mock(),current_encoding='utf-8')
+        session=BoardSession(SimpleNamespace(connect_core=core,cursor='>'));session.board='SampleBoard';session.check_stop=None
+        selected=SimpleNamespace(aid='Sample01',index=7,title='Fixture',author='tester',url='https://example.invalid',money=0,list_date='12/06',push_number=0,lock_post=False)
+        def returned():session.view='list'
+        session._return_to_list=Mock(side_effect=returned);session._query=Mock(return_value=selected)
+        session._resize_list=Mock(side_effect=lambda n:setattr(core.config,'screen_height',n))
+        session._restore_height=Mock(side_effect=lambda:setattr(core.config,'screen_height',session.retry_height))
+        session.confirm_list=Mock(return_value=True);session._prepare_query_article=Mock(side_effect=lambda:setattr(session,'_open_from_list',True))
+        return session,selected
+    def transport_class(self,transport):
+        class Transport:
+            def __init__(self,*args):self.core=args[0].connect_core
+            def install(self):return transport.install()
+            def restore(self):return transport.restore()
+            def send(self,key,accept):transport.send(key,accept);return ''
+            def read_pass(self,*args):return transport.read_pass(*args)
+            @property
+            def last_read_method(self):return transport.last_read_method
+        return Transport
+    def post(self):return dict(full_content='preserved source body',ansi_lines={'0':[['preserved source body',[]]]},ansi_coverage={'total':1,'matched':1},ansi_diagnostics={'reached_end':True},digest_path='#Sample01')
+    def test_short_page_reader_brackets_body_with_aid_and_restores_height(self):
+        s,selected=self.fixture();transport=Mock();transport.last_read_method='page';transport.link_decoders={};transport.read_pass.return_value=self.post()
+        with patch('digest_session.DigestSession',self.transport_class(transport)):post=s.read_shared_colored_post('SampleBoard','Sample01',source_index=7)
+        self.assertEqual(post['aid'],'Sample01');self.assertNotIn('digest_path',post)
+        self.assertEqual(post['ansi_diagnostics']['read_attempts'],1);self.assertTrue(post['ansi_diagnostics']['identity_verified'])
+        self.assertEqual(s.connect_core.config.screen_height,100);transport.restore.assert_called_once();transport.send.assert_called_once_with(command.enter,unittest.mock.ANY)
+        self.assertEqual(s._query.call_count,2)
+    def test_failed_page_uses_only_one_scrolling_attempt_in_same_session(self):
+        s,selected=self.fixture();transport=Mock();transport.last_read_method='screen_overlap';transport.link_decoders={};transport.read_pass.side_effect=[ValueError('page seam'),self.post()]
+        with patch('digest_session.DigestSession',self.transport_class(transport)):post=s.read_shared_colored_post('SampleBoard','Sample01',source_index=7)
+        self.assertEqual([c.args[1] for c in transport.read_pass.call_args_list],[1,2]);self.assertEqual(post['ansi_diagnostics']['read_attempts'],2)
+        self.assertEqual(transport.restore.call_count,2);self.assertEqual(s._query.call_count,3)
+    def test_wrong_identity_never_opens_body(self):
+        s,selected=self.fixture();selected.aid='Other001'
+        with patch('digest_session.DigestSession') as transport,self.assertRaises(BoardNavigationError):s.read_shared_colored_post('SampleBoard','Sample01',source_index=7)
+        transport.assert_not_called();self.assertEqual(s.connect_core.config.screen_height,100)
+    def test_bounded_failure_keeps_diagnostics_and_restores_hooks(self):
+        s,selected=self.fixture();transport=Mock();transport.last_read_method='screen_overlap';transport.read_pass.side_effect=ValueError('still ambiguous')
+        with patch('digest_session.DigestSession',self.transport_class(transport)),self.assertRaises(ArticleStalled) as caught:s.read_shared_colored_post('SampleBoard','Sample01',source_index=7)
+        self.assertEqual(len(caught.exception.capture_diagnostics['attempts']),2);self.assertFalse(caught.exception.capture_diagnostics['reached_end'])
+        self.assertEqual(transport.restore.call_count,2);self.assertEqual(s.connect_core.config.screen_height,100)
+
+    def test_actual_common_reader_uses_same_cells_for_sdk_text_and_colors(self):
+        from board_session import PAGE_DOWN_KEY
+        s,selected=self.fixture();core=s.connect_core;core.current_encoding='utf-8';core._stream_parsers={};core.last_timeout_was_silent=False
+        queue=[];core.get_screen_queue=lambda:queue
+        body=['source '+str(i) for i in range(1,31)];body[9]='https://example.invalid/short';keys=[]
+        def send(key,targets,*args,**kwargs):
+            keys.append(key);first=23 if key==PAGE_DOWN_KEY else 1;last=min(30,first+22)
+            rows=body[first-1:last]+['']*(23-(last-first+1))
+            footer=f'瀏覽 第 {2 if last==30 else 1}/2 頁 ({100 if last==30 else 0}%) 目前顯示: 第 {first}~{last} 行 (h)說明'
+            display='\r\n'.join(rows+[footer]).replace(body[9],'\x1b]8;;https://example.invalid/full-target\x07'+body[9]+'\x1b]8;;\x07')
+            wire=('\x1b[?2026h\x1b[2J\x1b[H\x1b[31m'+display+'\x1b[?2026l').encode()
+            core._stream_parsers.clear();text=core._stream_screen('utf-8',wire);queue[:]=[text]
+            return next((i for i,t in enumerate(targets) if t.is_match(text,'>')),-1)
+        s.send=send
+        post=s.read_shared_colored_post('SampleBoard','Sample01',source_index=7)
+        self.assertEqual(post['full_content'],'\n'.join(body));self.assertEqual(post['ansi_coverage'],dict(total=30,matched=30))
+        self.assertTrue(all('f1' in style for runs in post['ansi_lines'].values() for text,style in runs if text))
+        self.assertEqual(post['link_targets'][body[9]],'https://example.invalid/full-target')
+        self.assertIn('https://example.invalid/full-target',post['ansi_diagnostics']['hyperlink_targets'])
+        self.assertEqual(keys,[command.enter,PAGE_DOWN_KEY]);self.assertIsNone(s.terminal_state);self.assertFalse(s._terminal_screen_active)
+
+    def test_formal_fallback_uses_common_reader_and_preserves_manual_revision(self):
+        for complete in (False,True):
+            s,selected=self.fixture();s.capture_mode='page';s.view='list';s.get_post=Mock(return_value=dict(index=7,aid='Sample01'))
+            candidate=dict(self.post(),aid='Sample01',pass_format_check=True)
+            if not complete:candidate['ansi_coverage']={'total':1,'matched':0}
+            s.read_shared_colored_post=Mock(return_value=candidate)
+            old=dict(aid='Sample01',title='Old fixture',full_content='manual preserved',manual_ansi={'original':'manual-ansi/fixture.ans'},pass_format_check=True)
+            with tempfile.TemporaryDirectory() as tmp,closing(app.database(Path(tmp))) as db,patch.object(app,'STATE',dict(saved=0,skipped=0)),patch.object(app.STOP,'is_set',return_value=False),patch('ansi_capture.read_colored_post',side_effect=ArticleStalled(23)):
+                app.save_article(db,'SampleBoard',old,site='PTT2')
+                if complete:
+                    outcome,verified=app.download_article(s,db,'PTT2','SampleBoard','Sample01',source_index=7,existing=old,checkpoint=True)
+                    self.assertEqual(outcome,'saved');self.assertTrue(verified)
+                    self.assertEqual(json.loads(db.execute('SELECT data FROM article_revisions').fetchone()[0]),old)
+                    self.assertIn('replaces_manual',app.stored_article(db,'PTT2','SampleBoard','Sample01'))
+                else:
+                    with self.assertRaises(app.ArticleReadError):app.download_article(s,db,'PTT2','SampleBoard','Sample01',source_index=7,existing=old,checkpoint=True)
+                    self.assertEqual(app.stored_article(db,'PTT2','SampleBoard','Sample01')['full_content'],'manual preserved')
+                s.read_shared_colored_post.assert_called_once_with('SampleBoard','Sample01',source_index=7)

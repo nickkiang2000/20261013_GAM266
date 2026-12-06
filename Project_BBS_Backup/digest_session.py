@@ -1,12 +1,12 @@
 """PTT/PTT2 digest traversal. Unknown screens never receive guessed keys."""
 import json,re,time,base64
 from pathlib import Path
-from itertools import zip_longest
+from itertools import zip_longest,accumulate
 from types import SimpleNamespace
 from PyPtt import command,connect_core,screens,exceptions
 from article_frame import ArticleFrame, BlankScreenControls
 from ansi_capture import ColorScreen,CapturedLine,NumberedArticle,fold_numbered_rows,right_edge_marker
-from board_session import BoardNavigationError, article_footer, empty_article_notice
+from board_session import BoardNavigationError, article_footer, empty_article_notice, animation_notice
 import digest_archive as store
 
 PAGE_DOWN='\x1b[6~'
@@ -27,6 +27,22 @@ def temporary_notice(screen):
 
 def heading_identity(text):
     return re.sub(r'\s+','',text.split('看板',1)[0].replace('【精華文章】','').replace('◆',''))
+
+
+def directory_title(screen,board):
+    row=screen.splitlines()[0] if screen.splitlines() else ''
+    match=re.match(r'^\s*【\s*精\s*華\s*文\s*章\s*】\s*(?:◆\s*)?(.*?)\s*看板\s*《\s*'+re.escape(board)+r'\s*》\s*$',row,re.I)
+    return match[1].strip() if match else None
+
+
+def folder_title_matches(node,screen,board):
+    actual=directory_title(screen,board)
+    if actual is None:return False
+    compact=lambda value:re.sub(r'\s+','',value)
+    expected=compact(node['title']);observed=compact(actual)
+    if expected==observed:return True
+    # A station-clipped list label is a prefix, not a full heading identity.
+    return expected.endswith('…') and len(expected[:-1])>=8 and observed.startswith(expected[:-1])
 
 
 def restricted_marker(node):
@@ -63,7 +79,10 @@ def directory(screen,board):
 def listing(screen,board,parent='',cursor='>'):
     if not directory(screen,board):raise BoardNavigationError('精華區目錄畫面尚未通過辨識')
     result=[]
-    for row in screen.splitlines()[directory_checks(screen,board)['columns_row']+1:]:
+    rows=screen.splitlines();column_row=directory_checks(screen,board)['columns_row']
+    heading=rows[column_row];editor_heading=re.search(r'編\s*選',heading)
+    editor_column=screens._cell_len(heading[:editor_heading.start()]) if editor_heading else 0
+    for row in rows[column_row+1:]:
         m=re.match(r'^\s*(?:'+re.escape(cursor)+r'\s*)?(\d+)\s*([X)]|\.)?\s*([◆◇◎])\s*(.*?)\s+(\S+)\s+\[(\d{2}/\d{2}/\d{2})\]\s*$',row)
         if not m:
             if re.match(r'^\s*(?:'+re.escape(cursor)+r'\s*)?\d+\s*[X).]?',row):raise BoardNavigationError('精華區項目欄位不完整，未略過該列')
@@ -71,8 +90,19 @@ def listing(screen,board,parent='',cursor='>'):
         ordinal=int(m[1])
         if not 1<=ordinal<=100000:raise BoardNavigationError('目錄編號超過支援範圍')
         kind={'◆':'directory','◇':'article','◎':'index'}[m[3]]
+        title,editor=m[4].strip(),m[5]
+        # PTT draws fixed terminal cells, not whitespace-separated fields.
+        # A full-width title may touch the editor with no separating space.
+        if editor_column>=30:
+            boundary=next((i for i,width in enumerate(accumulate((screens._cell_len(char) for char in row),initial=0)) if width==editor_column),None)
+            date_start=m.start(6)-1
+            if boundary is None or boundary<m.start(4) or boundary>=date_start:
+                raise BoardNavigationError('精華區固定欄位邊界無法核對')
+            title=row[m.start(4):boundary].strip();editor=row[boundary:date_start].strip()
+            if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{1,11}|自動更新',editor):
+                raise BoardNavigationError('精華區編選欄位無法核對')
         result.append(dict(path=(parent+'-' if parent else '')+str(ordinal),parent=parent,ordinal=ordinal,
-            kind=kind,title=m[4].strip(),marker=m[2] if m[2] in ('X',')') else '',editor=m[5],source_date=m[6]))
+            kind=kind,title=title,marker=m[2] if m[2] in ('X',')') else '',editor=editor,source_date=m[6]))
     if len({n['ordinal'] for n in result})!=len(result):raise BoardNavigationError('目錄編號重複')
     return result
 
@@ -86,6 +116,26 @@ def bound_board_header(screen,board):
 
 def reader(screen):
     return article_footer(screen) is not None
+
+
+def numbered_tail_covered(capture,view):
+    """Prove short End windows against captured logical rows, including blanks.
+
+    No relaxed text/color comparison and no invented EOF: all reported source
+    rows must exist in a completed, connected capture with the same end extent.
+    """
+    from scroll_capture import padding
+    status,rows=view;first,last=status['first'],status['last']
+    if capture.result is None or capture.error or first is None or last!=capture.end or first<1 or first>last or status['percent']!=100:return False
+    offset=(capture.expected_end_lines or len(capture.result))-last
+    established=(len(capture.offsets)>=2 and capture.offsets[-1]==capture.offsets[-2]==offset)
+    if offset not in (0,capture.initial_extra) and not established:return False
+    if first-1+offset<0 or last+offset>len(capture.result) or any(not padding(row) for row in capture.result[last+offset:]):return False
+    folded,pending=capture.fold(rows)
+    expected=capture.result[first-1+offset:last+offset]
+    if pending or not expected or len(folded)<len(expected):return False
+    if any(not padding(row) for row in folded[len(expected):]):return False
+    return [capture.comparison_key(r) for r in folded[:len(expected)]]==[capture.comparison_key(r) for r in expected]
 
 
 def read_error_kind(reason):
@@ -149,19 +199,36 @@ class DigestSession:
         if isinstance(screen,str):self.observed_screens[encoding]=screen
         return screen
     def send(self,key,accept):
+        prior_screen=getattr(self,'screen','')
         self.stop();self.commands+=1
         self.buffers={};self.frames={};self.controls={};self.observed_screens={};owner=self
         class Target(connect_core.TargetUnit):
             def __init__(self):super().__init__(screens.Target.AnyKey,break_detect=True)
             def is_match(self,text,cursor):
                 frame=owner.frames.get(owner.core.current_encoding)
-                return bool(frame and frame.ready() and (accept(text) or temporary_notice(text)))
+                return bool(frame and frame.ready() and (accept(text) or temporary_notice(text) or animation_notice(text)))
         try:
             result=self.core.send(key,[Target()],refresh=False,screen_timeout=12)
             if result<0:
                 received=bool(self.buffers.get(getattr(self.core,'current_encoding',None)))
+                if received and not getattr(self,'refreshing_unknown',False) and self.path in getattr(self,'routes',{}):
+                    self.diagnostic('unrecognized_before_refresh')
+                    self.event('digest_unknown_refresh',path=self.path,method='single_readonly_redraw')
+                    self.refreshing_unknown=True
+                    try:
+                        refreshed=self.send(command.refresh,accept)
+                        if refreshed==prior_screen or self.is_dir(refreshed):
+                            raise BoardNavigationError('收到未知回應，重繪後仍無法確認原操作；保留待查')
+                        return refreshed
+                    finally:self.refreshing_unknown=False
                 raise BoardNavigationError('收到回應但畫面格式未辨識；已保留進度' if received else '未收到站方有效回應；已保留進度')
             self.screen=self.session._screen();encoding=self.core.current_encoding
+            if animation_notice(self.screen):
+                if getattr(self,'declining_animation',False):raise BoardNavigationError('動畫詢問未解除，保留待查')
+                self.event('digest_animation_declined',path=self.path,method='station_prompt_n')
+                self.declining_animation=True
+                try:return self.send('n',accept)
+                finally:self.declining_animation=False
             if temporary_notice(self.screen):
                 self.diagnostic('station_temporary_unavailable')
                 if getattr(self,'acknowledging_notice',False):raise BoardNavigationError('站方精華服務仍暫時不可用')
@@ -218,7 +285,7 @@ class DigestSession:
             return bool(('精華文章' in compact and self.board.casefold() in compact.casefold())
                 or ('精華管理' in compact and '讀取資料' in compact and self.board.casefold() in compact.casefold())
                 or (self.board.casefold() in compact.casefold() and '看板' in compact and '板主' in compact and '閱讀' in compact and '[i]' in compact)
-                or reader(text) or empty_article_notice(text) or temporary_notice(text) or DENIED.search(text))
+                or reader(text) or animation_notice(text) or empty_article_notice(text) or temporary_notice(text) or DENIED.search(text))
         terminal=getattr(self.session,'terminal_state',None)
         colored_screen='\n'.join(map(str,terminal.snapshot(self.core.current_encoding))) if terminal is not None else ''
         blocked=any(login.search(text) for text in [screen,colored_screen]+decoded)
@@ -228,6 +295,7 @@ class DigestSession:
             colored_screen=colored_screen if known else '',
             color_difference_rows=[i for i,(a,b) in enumerate(zip_longest(screen.split('\n'),colored_screen.split('\n'),fillvalue='')) if a!=b] if known and colored_screen else [],
             omission_reason='login_prompt' if blocked else 'unrecognized_context' if not known else None,
+            reader_status_candidates=[] if blocked else [line.strip()[:240] for text in [screen,colored_screen]+decoded for line in text.splitlines() if re.match(r'^\s*瀏覽\s*第\s*\d+',line)][:6],
             height=self.core.config.screen_height,encoding=getattr(self.core,'current_encoding',None),checks=checks,
             byte_counts={k:len(v) for k,v in self.buffers.items()},
             frames={k:v.diagnostics() for k,v in self.frames.items()},
@@ -337,7 +405,7 @@ class DigestSession:
             if not n or n['kind']!='directory':raise BoardNavigationError('恢復缺少已核對的祖先目錄：'+path)
             self._select(n);self.send(command.right,self.is_dir)
             expected=self.directory_headers.get(path)
-            if (expected is not None and heading_identity(self.screen.splitlines()[0])!=heading_identity(expected)) or n['title'] not in self.screen.splitlines()[0]:raise BoardNavigationError('恢復抵達錯誤目錄')
+            if (expected is not None and heading_identity(self.screen.splitlines()[0])!=heading_identity(expected)) or not folder_title_matches(n,self.screen,self.board):raise BoardNavigationError('恢復抵達錯誤目錄')
             self.current_parent=path
         self.event('digest_relocated',path=parent or '根目錄',method='existing_connection_board_z_path')
     def open(self,node,_attempt=0):
@@ -362,10 +430,13 @@ class DigestSession:
                 if any(self.buffers.values()):raise
                 self.screen=current
             if self.is_dir(self.screen) and self.screen==origin:
-                if restricted_marker(node):return 'restricted','目前帳號無法進入受限項目；已確認仍停在原目錄'
                 self.send(command.refresh,self.is_dir)
                 if self.screen!=origin:raise BoardNavigationError('開啟後目錄內容變動，保留待確認')
                 if attempt<2:continue
+                if restricted_marker(node):
+                    uncertain=BoardNavigationError('權限設定項目開啟無回應；尚無站方明確拒絕或無正文證據')
+                    uncertain.confirmed_original_directory=True
+                    raise uncertain
                 if node['kind']=='article' and node['path'] not in self.read_paths:
                     self.event('digest_title_only_verified',path=node['path'],attempts=3,rounds=2)
                     return 'empty','僅標題，無正文〔經重新定位及三次開啟核對〕'
@@ -380,7 +451,16 @@ class DigestSession:
                 if not re.search(r'任意鍵|繼續',self.screen):raise BoardNavigationError(reason+'；無法確認返回方式')
                 self.send(command.space,self.is_dir);return 'restricted',reason
             if node['kind']=='directory':
-                if not self.is_dir(self.screen) or node['title'] not in self.screen.splitlines()[0]:raise BoardNavigationError('未抵達預期子目錄')
+                if not self.is_dir(self.screen) or not folder_title_matches(node,self.screen,self.board):
+                    self.diagnostic('directory_identity_mismatch');raise BoardNavigationError('未抵達預期子目錄')
+                if node['title'].endswith('…'):
+                    entered=self.screen.splitlines()[0]
+                    self.send(command.left,self.is_dir)
+                    if heading_identity(self.screen.splitlines()[0])!=heading_identity(origin.splitlines()[0]):raise BoardNavigationError('截短目錄核對未返回原父目錄')
+                    self._select(node);self.send(command.right,self.is_dir)
+                    if self.screen.splitlines()[0]!=entered:raise BoardNavigationError('截短目錄再次進入的版頭不一致')
+                    self.event('digest_directory_identity_verified',path=node['path'],method='selected_ordinal_parent_round_trip')
+                node['verified_source_title']=directory_title(self.screen,self.board)
                 self.current_parent=node['path'];return 'directory',''
             if not reader(self.screen):raise BoardNavigationError('未抵達預期精華文章')
             return 'article',''
@@ -437,7 +517,10 @@ class DigestSession:
                         original_failed=snapshot()
                         self.send(command.up,reader);self.send(command.refresh,reader);up=snapshot()
                         self.send(command.down,reader);self.send(command.refresh,reader);restored=snapshot()
-                        if (restored[0]['first'],restored[0]['last'])==(status['first'],status['last']) and restored[1]==original_failed[1]:
+                        if restored[1]!=original_failed[1]:
+                            self.send(command.refresh,reader);confirmed=snapshot()
+                        else:confirmed=original_failed
+                        if (restored[0]['first'],restored[0]['last'])==(status['first'],status['last']) and restored==confirmed:
                             repaired=capture.confirm_colored_repaint(restored[1],up[1],status['first'],status['last'])
                             if repaired:
                                 self.event('digest_local_repaint',path=node['path'],rows=repaired)
@@ -481,17 +564,19 @@ class DigestSession:
                     single=step==0 and (first==1 and last is not None and not personal or status['page']==1 and status['total']==1)
                     if not single:
                         self.send(command.up,reader);earlier=snapshot();observations.append(earlier)
-                        if not overlap_candidates(keys(earlier[1]),keys(endpoint[1])) and not overlap_candidates(keys(earlier[1]),keys(original[1])):
+                        numbered_round_trip=(all(numbered_tail_covered(capture,v) for v in (original,endpoint,earlier))
+                            and earlier[0]['first']<endpoint[0]['first'])
+                        if not numbered_round_trip and not overlap_candidates(keys(earlier[1]),keys(endpoint[1])) and not overlap_candidates(keys(earlier[1]),keys(original[1])):
                             record_end('up_overlap_missing');raise DigestEndError('文末往返未取得有效彩色重疊')
                         self.send(END+command.refresh,reader);again=snapshot();observations.append(again)
                         # Compare observed body coverage, not a transient End layout.
                         # A different window must still be an exact colored suffix.
-                        valid=again[0]['percent']==100 and covered(again[1])
+                        valid=again[0]['percent']==100 and (covered(again[1]) or numbered_round_trip and numbered_tail_covered(capture,again))
                         stable=keys(trimmed(again[1]))==keys(trimmed(endpoint[1]))
                         if not valid or not stable:
                             self.send(command.refresh,reader);confirmed=snapshot();observations.append(confirmed)
                             stable=keys(trimmed(confirmed[1]))==keys(trimmed(again[1]))
-                            valid=stable and confirmed[0]['percent']==100 and covered(confirmed[1])
+                            valid=stable and confirmed[0]['percent']==100 and (covered(confirmed[1]) or numbered_round_trip and numbered_tail_covered(capture,confirmed))
                             if not valid and stable and confirmed[0]['percent']==100:
                                 repaired=capture.confirm_tail_repaint(confirmed[1],earlier[1],again[1])
                                 if repaired:
@@ -501,9 +586,9 @@ class DigestSession:
                                 record_end('round_trip_mismatch');raise DigestEndError('End 文末內容未由完整擷取覆蓋' if not covered(confirmed[1]) else '文末往返內容不一致')
                             self.event('digest_end_recovered',path=node['path'],method='covered_stable_repaint')
                         # The Up view proves this is a connected reader movement.
-                        if keys(earlier[1])==keys(again[1]):
+                        if keys(earlier[1])==keys(again[1]) and not numbered_round_trip:
                             record_end('no_movement');raise DigestEndError('文末往返未取得有效彩色重疊')
-                    elif endpoint[0]['percent']!=100 or not covered(endpoint[1]):
+                    elif endpoint[0]['percent']!=100 or not (covered(endpoint[1]) or numbered_tail_covered(capture,original) and numbered_tail_covered(capture,endpoint)):
                         record_end('end_not_covered');raise DigestEndError('End 文末內容未由完整擷取覆蓋')
                     if step==0 and personal:
                         self.send(HOME+command.refresh,reader)
@@ -527,9 +612,11 @@ class DigestSession:
                             raise DigestEndError('文章位置重置，拒絕接入其他文章')
                         test=copy.deepcopy(capture)
                         test.observe(styles,candidate['first'],candidate['last'],candidate['percent']==100)
-                        if not test.error:
-                            # Main loop observes the verified view exactly once.
+                        if not test.error and test.revision>capture.revision:
+                            # A valid but unchanged frame is not a forward bridge.
                             break
+                        if self.screen==before:
+                            small_steps=24;self.send(command.down,reader);break
                         if candidate['first'] is not None and first is not None and candidate['first']<=first:
                             small_steps=24;self.send(command.down,reader);break
                         if probe_no==24:raise ValueError('較大步幅無法核對重疊接縫')
@@ -540,6 +627,15 @@ class DigestSession:
                 after=article_footer(self.screen)
                 if after and after['page']==1 and status['page']>1:
                     raise DigestEndError('文章已變更，拒絕接入下一篇正文')
+                for stationary_retry in range(2):
+                    if self.screen!=before:break
+                    self.event('digest_stationary_retry',path=node['path'],attempt=stationary_retry+1)
+                    self.send(command.refresh,reader)
+                    if self.screen!=before:break
+                    self.send(command.down,reader)
+                after=article_footer(self.screen)
+                if after and (after['page']==1 and status['page']>1 or after['first'] is not None and first is not None and after['first']<first):
+                    raise DigestEndError('局部重試時文章位置重置')
                 if self.screen==before:raise DigestEndError('讀取未前進，改列文末待查')
             raise ValueError('逐行讀取超過畫面上限')
         except Exception:
@@ -625,7 +721,10 @@ class DigestSession:
             began=time.monotonic();outcome='failed'
             try:
                 post=self.read_pass(node,attempt+1)
-                self.back(parent_title)
+                try:self.back(parent_title)
+                except BoardNavigationError:
+                    self.event('digest_return_recovery',path=node['path'],parent=node['parent'])
+                    self.relocate(node['parent'])
                 post['ansi_diagnostics']['read_attempts']=attempt+1
                 post['ansi_diagnostics'].setdefault('verification','identity_ranges_overlap_colors_end')
                 if node['parent']=='' and node['kind']=='index':post['index_source']='root_i'
@@ -651,6 +750,7 @@ class DigestSession:
 def collect(session,db,site,board,paths,download,check_stop,event,recheck=False,root_only=False,update_directory=False,excluded_paths=None,cursor=None):
     excluded_paths=excluded_paths or []
     store.schema(db);store.reconcile_read_evidence(db,site,board);pending=store.pending_confirmations(db,site,board);transport=DigestSession(session,board,check_stop,event)
+    blocked=[]
     def walk(parent,depth=0):
         if depth>32:raise BoardNavigationError('目錄深度超過限制')
         check_stop();title=transport.screen.splitlines()[0]
@@ -673,7 +773,9 @@ def collect(session,db,site,board,paths,download,check_stop,event,recheck=False,
             if not selected and (not is_index or download and not update_directory):continue
             if update_directory and n['kind']=='directory' and not download:continue
             if n['kind']!='directory' and not download and not is_index:continue
-            if cursor and cursor.skipped(n):continue
+            if cursor and cursor.skipped(n):
+                if n['kind']=='directory':store.reconcile_directory_completion(db,site,board)
+                continue
             cached=store.body(db,site,board,n) if n['kind']!='directory' else None
             if not recheck and not is_index and cached:
                 store.status(db,site,board,n['path'],'saved');event('digest_reused',path=n['path']);
@@ -697,7 +799,9 @@ def collect(session,db,site,board,paths,download,check_stop,event,recheck=False,
             except (BoardNavigationError,exceptions.ConnectionClosed,ConnectionError,TimeoutError) as exc:
                 if n['path'] in transport.read_paths:store.record_read_started(db,site,board,n)
                 store.status(db,site,board,n['path'],'failed',str(exc) or type(exc).__name__)
-                event('digest_failed',path=n['path'],reason=str(exc) or type(exc).__name__)
+                targets=[p for p in paths if p==n['path'] or p.startswith(n['path']+'-')]
+                if n['kind']=='directory':blocked.append(n['path'])
+                event('digest_failed',path=n['path'],reason=str(exc) or type(exc).__name__,requested_targets=targets,stage='directory_navigation' if n['kind']=='directory' else 'article_open')
                 current=transport.session._screen()
                 if isinstance(exc,BoardNavigationError) and transport.is_dir(current) and (current==origin or getattr(exc,'confirmed_original_directory',False)):
                     transport.screen=current
@@ -723,14 +827,20 @@ def collect(session,db,site,board,paths,download,check_stop,event,recheck=False,
                 if cursor:cursor.done(n)
                 continue
             if kind=='directory':
+                store.confirm_title_clip(db,site,board,n,n.get('verified_source_title',''))
                 walk(n['path'],depth+1)
+                # The subtree is complete before the next network movement.
+                # A disconnect while returning must not leave a stale question mark.
+                store.status(db,site,board,n['path'],'listed')
                 if cursor:cursor.done(n)
                 transport.back(title)
-                store.status(db,site,board,n['path'],'listed')
             else:
                 try:
                     store.record_read_started(db,site,board,n)
                     post=transport.read(n,title);store.save_body(db,site,board,n,post)
+                    source_rows=post['full_content'].splitlines()
+                    source_title=next((re.sub(r'^\s*標題\s+','',row).strip() for row in source_rows[:3] if re.match(r'^\s*標題\s+',row)), '')
+                    store.confirm_title_clip(db,site,board,n,source_title)
                     event('digest_saved',path=n['path'],title=n['title'])
                     if is_index and update_directory:
                         count=store.save_index_skeleton(db,site,board,post['full_content'])
@@ -751,7 +861,7 @@ def collect(session,db,site,board,paths,download,check_stop,event,recheck=False,
         if parent=='':
             known={n['path'] for n in store.entries(db,site,board)}
             for path in paths:
-                if path not in known:raise ValueError('指定路徑不存在或因上層權限無法盤點：'+path)
+                if path not in known and not any(path==p or path.startswith(p+'-') for p in blocked):raise ValueError('指定路徑不存在或因上層權限無法盤點：'+path)
     try:
         transport.start()
         if root_only:

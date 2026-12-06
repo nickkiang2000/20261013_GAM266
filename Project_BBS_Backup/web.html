@@ -79,7 +79,12 @@ html[data-theme="light"] :is(.range-value,.folder-suffix) { background: #e7edf4;
                    gap: 8px; min-width: 0; border: 1px solid #343952; padding: 7px; }
 .download-action p { margin: 2px 0; }
 .test-action { margin-top: 8px; }
-.repair-section { margin-top: 10px; border-top: 1px solid #59658b; padding-top: 8px; }
+.advanced-panel { background:#10121a; border:1px solid #343952; padding:12px; margin:0; }
+.advanced-panel > summary { font-size:1rem; color:#e5e7ef; }
+.advanced-feature { padding-top:10px; margin-top:10px; border-top:1px solid #343952; }
+.advanced-feature h3 { font-size:.92rem; margin:0 0 6px; }
+html[data-theme="light"] .advanced-panel { background:#fff; border-color:#c4c8d3; }
+html[data-theme="light"] .advanced-panel > summary { color:#182033; }
 .repair-search, .repair-upload { display: grid; align-items: end; gap: 8px; margin-top: 6px; }
 .repair-search { grid-template-columns: minmax(0, 1fr) auto minmax(0, 2fr); }
 .repair-upload { grid-template-columns: minmax(0, 1fr) auto auto; }
@@ -161,7 +166,7 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
 }
 </style>
 <header class="heading"><h1>BBS文章備份程式</h1><div class="heading-actions">
-<span class="version">__APP_VERSION__</span><span class="ui-revision">介面修訂 2</span><button id="shutdown-app" type="button" title="僅在沒有下載或重整任務時結束程式">結束程式</button><p id="version-warning" hidden></p>
+<span class="version">__APP_VERSION__</span><button id="shutdown-app" type="button" title="僅在沒有下載或重整任務時結束程式">結束程式</button><p id="version-warning" hidden></p>
 <a href="downloader-guide.html" target="_blank" rel="noopener">操作說明與紀錄</a>
 <button type="button" id="desktop-toggle" aria-pressed="false">啟用桌面通知</button>
 <button type="button" id="theme-toggle" aria-pressed="true">切換淺色</button></div></header>
@@ -228,34 +233,8 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
         <p id="export-hint" class="hint">用本機資料重建全部 HTML，無須登入。</p>
     </div>
 </div>
-<details class="wide"><summary>離線輸出與導覽</summary><label>精華區打包資料夾<input id="package-path" placeholder="例如 2-9"></label><button type="button" id="package-export">匯出精華區 ZIP</button><p id="output-result" class="hint"></p></details>
 <p id="rate-status" class="hint wide" hidden></p>
-<details class="wide" id="test-area"><summary>單篇測試修正</summary>
-    <div class="advanced-fields">
-        <label class="half">指定文章 AID<input name="test_aid" placeholder="例如 1AdzogFB"></label>
-        <label class="half">測試擷取方式<select name="test_capture_mode"><option value="line">逐行 ↓</option><option value="page">逐頁（Page Down）</option></select></label>
-        <label class="wide"><input name="test_short_terminal" type="checkbox"> 模擬一般 BBS 的 24 列畫面（相容讀取）</label>
-    </div>
-    <div class="download-action test-action">
-        <button type="button" id="test-download" aria-describedby="test-summary">登入並測試下載</button>
-        <p id="test-summary" class="hint destination"></p>
-    </div>
-    <div class="repair-section">
-        <strong>匯入人工 ANSI 備份</strong>
-        <div class="repair-search">
-            <label>搜尋備份根目錄<input id="repair-root" name="repair_root" placeholder="使用首頁的備份根目錄"></label>
-            <button type="button" id="repair-find">查找問題文章</button>
-            <label>待查文章<select id="repair-target" disabled><option value="">請先查找問題文章</option></select></label>
-        </div>
-        <div class="repair-upload">
-            <label>本機 ANSI 檔<input id="repair-file" type="file" accept=".ans"></label>
-            <button type="button" id="repair-preview" disabled>預覽</button>
-            <button type="button" id="repair-confirm" disabled>匯入</button>
-        </div>
-        <p id="repair-preview-text" class="destination" role="status"></p>
-        <a id="repair-index" target="_blank" rel="noopener" hidden>開啟更新後的離線索引</a>
-    </div>
-</details>
+
 </form>
 <section><div class="status-header"><h2>下載狀態</h2><button type="button" id="stop" disabled>停止</button></div>
 <p id="status" role="status">尚未開始</p>
@@ -275,6 +254,35 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
 <p id="export-count">等待下載結束</p><p class="destination" id="index-path"></p>
 <p class="destination"><a id="index-link" target="_blank" rel="noopener" hidden></a></p></div>
 <p id="timing" class="hint"></p><p id="log-path" class="hint destination"></p></section>
+<details class="wide advanced-panel" id="advanced-area"><summary>進階功能</summary>
+    <div class="advanced-feature" id="repair-area">
+        <h3>匯入人工 ANSI 備份</h3><p id="repair-help" class="hint"></p>
+        <div class="repair-search">
+            <label>搜尋備份根目錄<input id="repair-root" name="repair_root" form="form" placeholder="使用首頁的備份根目錄"></label>
+            <button type="button" id="repair-find">查找問題文章</button>
+            <label>待查文章<select id="repair-target" disabled><option value="">請先查找問題文章</option></select></label>
+        </div>
+        <div class="repair-upload">
+            <label>本機 ANSI 檔<input id="repair-file" type="file" accept=".ans"></label>
+            <button type="button" id="repair-preview" disabled>預覽</button>
+            <button type="button" id="repair-confirm" disabled>匯入</button>
+        </div>
+        <p id="repair-preview-text" class="destination" role="status"></p>
+        <a id="repair-index" target="_blank" rel="noopener" hidden>開啟更新後的離線索引</a>
+    </div>
+<div class="advanced-feature" id="test-area"><h3>單篇測試修正</h3>
+    <div class="advanced-fields">
+        <label class="half">指定文章 AID<input form="form" name="test_aid" placeholder="例如 1AdzogFB"></label>
+        <label class="half">測試擷取方式<select form="form" name="test_capture_mode"><option value="line">逐行 ↓</option><option value="page">逐頁（Page Down）</option></select></label>
+        <label class="wide"><input form="form" name="test_short_terminal" type="checkbox"> 模擬一般 BBS 的 24 列畫面（相容讀取）</label>
+    </div>
+    <div class="download-action test-action">
+        <button type="button" id="test-download" aria-describedby="test-summary">登入並測試下載</button>
+        <p id="test-summary" class="hint destination"></p>
+    </div>
+</div>
+<div class="advanced-feature" id="package-area" hidden><h3>精華區打包</h3><label>精華區打包資料夾<input id="package-path" placeholder="例如 2-9"></label><button type="button" id="package-export">匯出精華區 ZIP</button><p id="output-result" class="hint"></p></div>
+</details>
 </main>
 <aside id="notice" class="notice" hidden>
     <button type="button" id="close-notice" aria-label="關閉提醒">×</button>
@@ -438,6 +446,7 @@ function showResult(state) {
     if (state.reused_local) summary.push(`沿用本機 ${state.reused_local} 篇`);
     if (state.diagnostic_saved) summary.push(`診斷另存 ${state.diagnostic_saved} 筆（正文未更新）`);
     if (state.ansi_review) summary.push(`配色／接合待核對 ${state.ansi_review} 篇`);
+    if(state.digest_last_failed_targets?.some(p=>p!==state.digest_last_failed_path))summary.push('尚未抵達指定文章 '+state.digest_last_failed_targets.join(', '));
     if(state.digest_last_failed_path)summary.push('最後未完成路徑 '+state.digest_last_failed_path+' · '+(state.digest_last_failed_reason||''));
     if (state.unresolved) summary.push(`待查 ${state.unresolved} 筆`);
     if (state.unavailable) summary.push(state.operation==='digest'?`無權限跳過 ${state.unavailable} 項`:`刪除、鎖定或無正文 ${state.unavailable} 筆`);
@@ -507,7 +516,9 @@ function updateFormSummary() {
     form.elements.board.pattern = ccns ? '[A-Za-z0-9_.\\-]{1,30}' : '[A-Za-z0-9_\\-]{1,30}';
     form.elements.test_capture_mode.disabled = ccns;
     form.elements.test_short_terminal.disabled = ccns;
-    document.getElementById('ccns-note').hidden = true;
+    const ccnsDigest=ccns&&contentKindValue()==='digest';
+    document.getElementById('ccns-note').hidden=!ccnsDigest;
+    document.getElementById('ccns-note').textContent=ccnsDigest?'CCNS 精華區尚未支援線上下載。目錄欄位、系統索引與異動文章格式不同，不能以名稱或固定編號套用 PTT 的索引流程。':'';
 
     const {start, direction, site, board, count, folder, backup_mode,
         test_aid, test_capture_mode, test_short_terminal} = form.elements;
@@ -771,6 +782,7 @@ async function repairRequest(path, data) {
 }
 
 function repairLabel(target) {
+    if(target.content_kind==='digest')return `${target.site}／${target.board}／${target.path} · ${target.title} · ${target.status}`;
     return `${target.site}／${target.board}／第 ${target.index ?? '未取得'} 篇 · AID ${target.aid ?? '未取得'} · ${target.status ?? '讀取待查'}`;
 }
 
@@ -806,7 +818,7 @@ document.getElementById('repair-find').onclick = () => runRepair(async () => {
     clearRepairTargets();
     const revision = repairRevision;
     const root = repairRoot.value.trim() || rootFolder(form.elements.folder.value);
-    const result = await repairRequest('/repair-targets', {root});
+    const result = await repairRequest('/repair-targets', {root,content_kind:contentKindValue()});
     if (revision !== repairRevision) return;
     repairRoot.value = root;
     formEdited = true;
@@ -845,7 +857,7 @@ repairPreview.onclick = () => runRepair(async () => {
     repairDraft = {...payload, ticket: result.ticket};
     const encoding = result.decode_replacements ? `\n${result.decode_replacements} 處無法解碼，原始檔會保留。` : '';
     const provenance = result.source_board ? `\n原始來源板：${result.source_board} → 備份目標板：${result.target_board}${result.forwarded ? '（轉錄文章，保留原標頭）' : ''}` : '';
-    setText('repair-preview-text', `${file.name} · ${result.title}\n匯入 ${repairLabel(target)}\n${result.folder}${encoding}${provenance}`);
+    setText('repair-preview-text', `${file.name} · ${result.title}\n匯入 ${repairLabel(target)}\n${result.folder}${encoding}${provenance}${result.preview_content ? '\n共 '+result.line_count+' 行 · 原文預覽\n'+result.preview_content : ''}`);
 });
 repairConfirm.onclick = () => runRepair(async () => {
     if (!repairDraft) return;
@@ -854,7 +866,7 @@ repairConfirm.onclick = () => runRepair(async () => {
     const result = await repairRequest('/repair-import', draft);
     if (revision !== repairRevision) return;
     repairTargets = repairTargets.filter(target => !(target.folder === draft.folder && target.site === draft.site
-        && target.board === draft.board && target.index === draft.index && target.aid === draft.aid));
+        && target.board === draft.board && (draft.content_kind==='digest' ? target.path === draft.path && target.fingerprint === draft.fingerprint : target.index === draft.index && target.aid === draft.aid)));
     renderRepairTargets();
     clearRepairPreview();
     repairFile.value = '';
@@ -865,6 +877,7 @@ repairConfirm.onclick = () => runRepair(async () => {
     const message = result.index_url ? '已匯入人工備份並更新離線索引。'
         : '人工備份已存檔。離線索引未能更新，請執行「離線內容重整」。';
     setText('repair-preview-text', `${message}\n${result.folder}`);
+    if(draft.content_kind==='digest')await loadDigestTree();
 });
 
 form.addEventListener('submit', event => {
@@ -965,7 +978,7 @@ async function refresh() {
     const issueScope=!lastDigestIssueContext||digestContextKey(lastDigestIssueContext)===digestContextKey(digestConfig());
     document.getElementById('digest-exclude-issue').disabled=document.getElementById('digest-exclude-issue').disabled||!issueScope;
     document.getElementById('digest-exclude-issue').title='從目前範圍排除本次仍失敗的文章';
-    setText(status,state.message+(state.digest_last_failed_path?'\n最後未完成：'+state.digest_last_failed_path+' · '+state.digest_last_failed_reason:'')+(dp?`\n目前 ${dp.current||'根目錄'} · 已發現 ${dp.discovered||0} 項 · 已保存 ${dp.saved||0} 篇 · 無權限 ${dp.restricted||0} 項 · 待查 ${dp.failed||0} 篇`:''));
+    setText(status,state.message+(state.digest_last_failed_path?'\n最後未完成：'+state.digest_last_failed_path+' · '+state.digest_last_failed_reason:'')+(state.digest_last_failed_targets?.some(p=>p!==state.digest_last_failed_path)?'\n尚未抵達指定文章：'+state.digest_last_failed_targets.join(', '):'')+(dp?`\n目前 ${dp.current||'根目錄'} · 已發現 ${dp.discovered||0} 項 · 已保存 ${dp.saved||0} 篇 · 無權限 ${dp.restricted||0} 項 · 待查 ${dp.failed||0} 篇`:''));
     progress.hidden = !state.batch_total;
     let scan = '—';
     let range = '';
@@ -1061,6 +1074,9 @@ function showContentKind(){
     document.querySelector('.scan-fields').hidden=digest;
     form.elements.backup_mode.querySelector('[value=metadata]').textContent=digest?'僅更新目錄':'僅更新看板資訊';
     document.getElementById('test-area').hidden=digest;
+    document.getElementById('package-area').hidden=!digest;
+    document.getElementById('repair-help').textContent=digest?'先查找待查文章，再將來源檔命名為「站台_看板_digest_數字路徑.ans」後預覽，例如 PTT2_NickBoy_digest_6-21-16.ans。保留原文，可無版頭。':'先查找待查文章，再選擇對應的 ANSI 檔預覽及匯入。';
+    clearRepairTargets();
     document.getElementById('run').closest('.download-action').hidden=digest;
     document.getElementById('resume').closest('.download-action').hidden=false;
     updateFormSummary();
@@ -1071,6 +1087,8 @@ function showContentKind(){
     updateDownloadButtons();
 }
 contentKind.addEventListener('change',showContentKind);
+document.getElementById('advanced-area').addEventListener('input',updateFormSummary);
+for(const key of ['site','board'])form.elements[key].addEventListener('change',clearRepairTargets);
 async function runOfflineOutput(action){
  const response=await fetch('/output',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:JSON.stringify({...digestConfig(),action,path:document.getElementById('package-path').value.trim()})});
  const result=await response.json();if(!response.ok)showNotice('無法開始輸出',result.error||'請檢查設定');else showNotice('離線輸出已開始','完成後會顯示輸出位置。');
@@ -1211,11 +1229,11 @@ function renderDigestTree(nodes,preserve=false){
     const followKey=digestFollowApplies()?digestFollow.task+':'+digestFollow.parent+':'+digestFollow.selectionKey:'';
     const modeSignature=JSON.stringify(Array.from(digestBranchModes))+'|'+followKey;
     const annotatable=n=>n.kind==='article'&&n.status==='failed'&&!n.read_started&&/開啟無回應|未收到新畫面/.test(n.reason||'');
-    const same=preserve&&selection===digestRenderedSelection&&modeSignature===digestRenderedModes&&previous.length===nodes.length&&previous.every((n,i)=>['path','parent','kind','title','marker','fingerprint'].every(k=>n[k]===nodes[i][k])&&annotatable(n)===annotatable(nodes[i]));
+    const same=preserve&&selection===digestRenderedSelection&&modeSignature===digestRenderedModes&&previous.length===nodes.length&&previous.every((n,i)=>['path','parent','kind','title','display_title','marker','fingerprint'].every(k=>n[k]===nodes[i][k])&&annotatable(n)===annotatable(nodes[i]));
     currentDigestNodes=nodes;digestRenderedSelection=selection;digestRenderedModes=modeSignature;
     const failedAncestors=new Set();for(const n of nodes)if(n.status==='failed'){let p=n.path;while(p){failedAncestors.add(p);p=p.includes('-')?p.slice(0,p.lastIndexOf('-')):'';}}
-    const hintText=n=>(n.marker==='X'?'〔僅版主〕':n.marker===')'?'〔版主／看板成員〕':'')+({saved:'已保存',listed:'目錄已核對',restricted:'目前帳號無權限',failed:'下載待查',discovered:'尚未下載',empty:'僅標題，無正文'}[n.status]||n.status);
-    function paintStatus(n,e){e.node=n;e.failed=failedAncestors.has(n.path);e.baseHint=hintText(n);e.hint.title=n.reason||'';paintDigestCompletion(e);}
+    const hintText=n=>(n.marker==='X'?'〔僅版主〕':n.marker===')'?'〔版主／看板成員〕':'')+(n.display_reason||(n.manual_ansi&&n.status==='saved'?'已人工匯入':({saved:'已保存',listed:'目錄已核對',restricted:'目前帳號無權限',failed:'下載待查',discovered:'尚未下載',empty:'僅標題，無正文'}[n.status]||n.status)));
+    function paintStatus(n,e){e.node=n;e.failed=failedAncestors.has(n.path);e.baseHint=hintText(n);e.hint.title=n.display_reason||n.reason||'';paintDigestCompletion(e);}
     if(same&&nodes.every(n=>digestElements.has(n.path))){for(let i=0;i<nodes.length;i++){Object.assign(previous[i],nodes[i]);paintStatus(previous[i],digestElements.get(nodes[i].path));}currentDigestNodes=previous;setDigestSummary(previous);positionDigestFollow();return;}
     digestElements=new Map();tree.replaceChildren();
     if(!nodes.length){tree.textContent='尚未取得精華區目錄。請登入並更新目錄。';return;}
@@ -1244,7 +1262,7 @@ function renderDigestTree(nodes,preserve=false){
             const label=document.createElement(n.kind==='directory'?'summary':'span');label.className='digest-line';
             if(n.kind==='directory'){const toggle=makeToggle(n.path);label.append(toggle);label.onclick=e=>{if(!e.target.closest('input,button')){e.preventDefault();toggle.click();}};}
             else{const spacer=document.createElement('span');spacer.style.width='1.6em';spacer.style.flex='none';label.append(spacer);}
-            const box=document.createElement('input');box.type='checkbox';box.dataset.digestPath=n.path;box.checked=all||!updating&&Array.from(selected).some(p=>withinDigest(n.path,p));box.indeterminate=box.checked?Array.from(displayExcluded).some(p=>p.startsWith(n.path+'-')):!updating&&Array.from(selected).some(p=>p.startsWith(n.path+'-'));box.checked=box.checked&&!Array.from(displayExcluded).some(p=>withinDigest(n.path,p));box.disabled=all||updating||digestFollowApplies();box.setAttribute('aria-label','選取 '+n.path+' '+n.title);
+            const box=document.createElement('input');box.type='checkbox';box.dataset.digestPath=n.path;box.checked=all||!updating&&Array.from(selected).some(p=>withinDigest(n.path,p));box.indeterminate=box.checked?Array.from(displayExcluded).some(p=>p.startsWith(n.path+'-')):!updating&&Array.from(selected).some(p=>p.startsWith(n.path+'-'));box.checked=box.checked&&!Array.from(displayExcluded).some(p=>withinDigest(n.path,p));box.disabled=all||updating||digestFollowApplies();box.setAttribute('aria-label','選取 '+n.path+' '+(n.display_title||n.title));
             box.addEventListener('click',e=>e.stopPropagation());
             box.addEventListener('change',()=>{
                 if(digestFollowApplies())return;
@@ -1271,7 +1289,7 @@ function renderDigestTree(nodes,preserve=false){
                 document.getElementById('digest-paths').value=paths.concat(Array.from(digestExcludedPaths,p=>'!'+p)).join(', ');saveDigestExcludes();renderDigestTree(nodes,true);updateDigestConditions();
             });
 
-            const text=document.createElement('span');text.textContent=n.path+' '+(n.kind==='directory'?'◆ ':n.kind==='index'?'◎ ':'◇ ')+n.title;
+            const text=document.createElement('span');text.textContent=n.path+' '+(n.kind==='directory'?'◆ ':n.kind==='index'?'◎ ':'◇ ')+(n.display_title||n.title);
             const completion=document.createElement('span'),hint=document.createElement('small');hint.style.marginLeft='8px';text.append(hint);const elements={completion,hint,label};paintStatus(n,elements);digestElements.set(n.path,elements);label.append(box,completion,text);
             if(n.kind==='article'&&n.status==='failed'&&!n.read_started&&/開啟無回應|未收到新畫面/.test(n.reason||'')){
                 const confirm=document.createElement('button');confirm.type='button';confirm.textContent='確認僅標題';confirm.style.fontSize='inherit';
@@ -1296,7 +1314,8 @@ let digestTreeRequest=0;
 async function loadDigestTree(){
     digestLiveVersion='';
     const ticket=++digestTreeRequest;const data=digestConfig();
-    if(!data.board || !data.folder || data.site==='CCNS')return;
+    if(data.site==='CCNS'){digestTreeRequest++;digestLoadedContext='';renderDigestTree([]);setText('digest-summary','CCNS 精華區尚未支援線上下載。');return;}
+    if(!data.board || !data.folder)return;
     try{
         const response=await fetch('/digest/tree',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:JSON.stringify(data)});
         const payload=await response.json();if(!response.ok)throw Error(payload.error||'無法取得本機目錄');
@@ -1338,7 +1357,7 @@ document.getElementById('digest-pending-fill').onclick=async()=>{
     try{
         const context=digestContextKey(digestConfig());await loadDigestTree();
         if(context!==digestContextKey(digestConfig())||digestLoadedContext!==context)throw Error('目錄尚未更新，請再試一次');
-        const all=currentDigestNodes.filter(n=>n.kind==='article'&&n.status==='failed'&&!Array.from(digestExcludedPaths).some(p=>withinDigest(n.path,p)));
+        const all=currentDigestNodes.filter(n=>n.kind==='article'&&(n.status==='failed'||n.status==='discovered'&&(n.reason||'').startsWith('權限設定項目待核對'))&&!Array.from(digestExcludedPaths).some(p=>withinDigest(n.path,p)));
         if(!all.length){showNotice('沒有可填入的待查文章','目前沒有待查文章，或皆位於排除範圍內。');return;}
         // Exact paths already omit excluded descendants; do not append orphan ! clauses.
         applyDigestIssuePaths(all.map(n=>n.path).join(', '),true);

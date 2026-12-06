@@ -42,6 +42,12 @@ def article_footer(screen):
     return dict(footer=footer,page=page,total=total,percent=percent,first=first,last=last,personalized=personal)
 
 
+def animation_notice(screen):
+    """Only the existing, explicit station playback question; never login text."""
+    if re.search(r'請輸入[^\n]*(?:代號|帳號|密碼)|password\s*:|login\s*:',screen,re.I):return False
+    return any(prompt in screen for prompt in screens.Target.Animation)
+
+
 def empty_article_notice(screen):
     rows=[row.strip() for row in screen.splitlines() if row.strip()]
     return len(rows)==1 and bool(re.fullmatch(r'◆\s*此文章無內容\s*(?:\[\s*按任意鍵繼續\s*\]|按任意鍵繼續)',rows[0]))
@@ -840,6 +846,103 @@ class BoardSession:
         self._restore_height()
         attempt['stage'] = 'finished'
         return body
+
+    def read_shared_colored_post(self, board, aid, *, source_index=None):
+        """Use the digest-proven 24-row reader, retaining board AID navigation.
+
+        Each attempt re-queries the same AID. No reconnect, login, or credential
+        persistence is performed, and the caller still validates manual replacement.
+        """
+        from digest_session import DigestSession, reader
+        from terminal_links import TerminalLinks
+        class BoardReaderTransport(DigestSession):
+            def __init__(owner,*args):
+                super().__init__(*args);owner.link_decoders={};owner.link_bytes={};owner.link_frames=[]
+            def capture(owner,encoding,chunk):
+                decoder=owner.link_decoders.setdefault(encoding,TerminalLinks())
+                visible=decoder.feed(chunk);owner.link_bytes.setdefault(encoding,bytearray()).extend(visible)
+                return super().capture(encoding,chunk)
+            def send(owner,key,accept):
+                owner.link_bytes={}
+                for decoder in owner.link_decoders.values():decoder.reset_frame()
+                text=super().send(key,accept);encoding=owner.core.current_encoding
+                decoder=owner.link_decoders.get(encoding)
+                if decoder and decoder.occurrences and reader(text):
+                    from link_positions import frame_links
+                    rows=text.splitlines()[:-1]
+                    marks=frame_links(bytes(owner.link_bytes.get(encoding,b'')),encoding,FALLBACK_HEIGHT,decoder.occurrences,rows)
+                    if marks:owner.link_frames.append(dict(rows=rows,links=marks))
+                return text
+        stop=self.check_stop or (lambda:None)
+        if self.board!=board:raise BoardNavigationError('共用讀取前看板身分不符')
+        self._return_to_list()
+        self.retry_height=self.connect_core.config.screen_height
+        events=[];attempts=[];post=None;selected=None
+        def event(name,**details):
+            events.append(dict(event=name,**{k:v for k,v in details.items() if k in ('reason','method','pass_no','seconds','rows','steps')}))
+            if len(events)>24:del events[0]
+        try:
+            self._resize_list(FALLBACK_HEIGHT)
+            for attempt in range(2):
+                stop();self._return_to_list()
+                selected=self._query(lib_util.check_aid(aid)+command.enter)
+                if selected.aid!=aid or selected.lock_post or source_index is not None and selected.index!=source_index:
+                    raise BoardNavigationError('共用讀取前文章代碼或編號不符')
+                self._prepare_query_article()
+                transport=BoardReaderTransport(self,board,stop,event)
+                transport.path='#'+aid
+                key=command.enter if getattr(self,'_open_from_list',False) else command.enter*2
+                self._open_from_list=False
+                # Seed a fresh article terminal only after AID/list navigation.
+                # The opening response must supply the source; no local body is replayed.
+                from terminal_state import TerminalState
+                original_terminal=self.terminal_state;original_active=self._terminal_screen_active
+                self.terminal_state=TerminalState(FALLBACK_HEIGHT);self._terminal_screen_active=True
+                transport.install();began=time.monotonic()
+                try:
+                    transport.send(key,reader);self.view='article'
+                    post=transport.read_pass(dict(path='#'+aid,title=selected.title),attempt+1)
+                    attempts.append(dict(pass_no=attempt+1,method=transport.last_read_method,seconds=round(time.monotonic()-began,3),outcome='read_complete'))
+                except (ValueError,BoardNavigationError) as exc:
+                    # Retry only from an identifiable article/list screen.
+                    if self.view=='article' or reader(self._screen()):self.view='article'
+                    elif isinstance(exc,BoardNavigationError) and not self.confirm_list(board):raise
+                    attempts.append(dict(pass_no=attempt+1,method=getattr(transport,'last_read_method','unknown'),seconds=round(time.monotonic()-began,3),outcome='rejected',reason=str(exc)))
+                    if attempt:
+                        error=ArticleStalled(None,'共用24列讀取未通過完整核對，人工及既有正文保留')
+                        error.capture_diagnostics=dict(reader='shared_24_page_then_overlap',attempts=attempts,events=events,reached_end=False)
+                        raise error from exc
+                finally:
+                    transport.restore()
+                    self.terminal_state=original_terminal;self._terminal_screen_active=original_active
+                self._return_to_list()
+                if post is not None:break
+            # A verified return and same identity bracket the entire body capture.
+            current=self._query(lib_util.check_aid(aid)+command.enter)
+            if current.aid!=aid or current.index!=selected.index:raise BoardNavigationError('共用讀取後文章身分已變動')
+            self._return_to_list()
+            decoder=transport.link_decoders.get(self.connect_core.current_encoding)
+            if decoder:
+                post['ansi_diagnostics']['hyperlink_targets']=sorted(decoder.targets)
+                targets={label:next(iter(values)) for label,values in decoder.links.items() if len(values)==1 and label in post['full_content']}
+                if targets:post['link_targets']=targets
+                if transport.link_frames:
+                    from link_positions import resolve_links
+                    mapped=resolve_links(post['full_content'],transport.link_frames)
+                    if mapped:post['link_occurrences']=mapped
+            post.pop('digest_path',None)
+            post.update(board=board,aid=aid,index=selected.index,author=selected.author,title=selected.title,
+                        url=selected.url,money=selected.money,list_date=selected.list_date,push_number=selected.push_number,
+                        is_lock=False,post_status=data_type.PostStatus.EXISTS,comments=[],pass_format_check=False)
+            rows=post['full_content'].splitlines()
+            if len(rows)>=3 and all(rows[i].lstrip().startswith(label) for i,label in enumerate(('作者','標題','時間'))):
+                post=_api_get_post._parse_post_content(self.api,post,board,post['full_content'])
+            else:post.update(terminal_verified=True,headerless=True)
+            post.setdefault('ansi_diagnostics',{}).update(reader='shared_24_page_then_overlap',read_attempts=len(attempts),attempts=attempts,events=events,identity_verified=True)
+            return json.loads(json.dumps(post,cls=AutoJsonEncoder))
+        finally:
+            # Do not guess navigation after a lost connection or unknown screen.
+            if self.confirm_list(board):self._restore_height()
 
     def _recover_stalled_article(self, exc, selected=None, get_numbering=None, fallback_attempts=None):
         match = re.fullmatch(r'get_content: stuck at line (\d+)', str(exc))

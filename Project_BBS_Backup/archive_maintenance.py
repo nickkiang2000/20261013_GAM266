@@ -127,3 +127,32 @@ def annotate_confirmed_year(db, site, board, index, year):
     post['date_annotation']=dict(kind='user_confirmed_neighbor_year',date=inferred.strftime('%Y-%m-%d'),references=references)
     with db:db.execute('UPDATE articles SET data=? WHERE site=? AND board=? AND aid=?',(json.dumps(post,ensure_ascii=False),site,board,aid))
     return post['date_annotation']
+
+
+def resolve_fulfilled_read_issues(db,folder):
+    """Resolve only read errors superseded by a later verified saved body.
+
+    Manual imports remain manual: never alter batch_verified or traversal cursors.
+    """
+    import re
+    from manual_archive import parse_ansi_article
+    import issue_records
+    folder=Path(folder).resolve();resolved=[]
+    rows=db.execute("SELECT i.site,i.board,i.idx,i.aid,i.last_seen,a.fetched,a.data FROM article_issues i JOIN articles a ON a.site=i.site AND a.board=i.board AND a.aid=i.aid WHERE i.issue_key NOT LIKE 'html:%' AND a.fetched>i.last_seen").fetchall()
+    for site,board,idx,aid,last,fetched,raw in rows:
+        post=json.loads(raw);manual=post.get('manual_ansi');method='automatic'
+        if manual:
+            name=manual.get('original','')
+            if not re.fullmatch(r'manual-ansi/[0-9a-f]{64}\.ans',name):continue
+            path=(folder/name).resolve()
+            if not path.is_relative_to(folder) or not path.is_file():continue
+            data=path.read_bytes()
+            if sha256(data).hexdigest()!=path.stem:continue
+            try:source,parsed=parse_ansi_article(data)
+            except (ValueError,UnicodeError):continue
+            if not post.get('terminal_verified') or parsed['full_content']!=post.get('full_content'):continue
+            method='manual_ansi'
+        elif reading_rank(post)!=2:continue
+        with db:issue_records.resolve(db,site,board,idx,aid)
+        resolved.append(dict(site=site,board=board,index=idx,aid=aid,method=method))
+    return resolved

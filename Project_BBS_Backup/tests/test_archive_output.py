@@ -17,6 +17,16 @@ class OutputTests(unittest.TestCase):
                 if n['path'] in ('1','2-1','2-2-1'):d.save_body(db,'PTT2','Sample',n,dict(title=n['title'],full_content='OUTSIDE_SECRET' if n['path']=='1' else 'saved '+n['path'],ansi_lines={},ansi_coverage={'total':1,'matched':1},ansi_diagnostics={'reached_end':True}))
         (self.folder/'index.html').write_text('original index',encoding='utf-8');(self.folder/'keep.bin').write_bytes(b'original data')
     def hashes(self):return {str(p.relative_to(self.folder)):hashlib.sha256(p.read_bytes()).hexdigest() for p in self.folder.rglob('*') if p.is_file()}
+    def test_package_preserves_index_title_hint_without_modifying_source(self):
+        with closing(app.database(self.folder)) as db:
+            raw=next(n for n in d.entries(db,'PTT2','Sample') if n['path']=='2-3')
+            with db:
+                db.execute("UPDATE digest_entries SET title='',status='empty' WHERE site='PTT2' AND board='Sample' AND path='2-3'")
+                db.execute('INSERT INTO digest_title_hints VALUES(?,?,?,?,?,?)',('PTT2','Sample','2-3',raw['fingerprint'],'Index note title','verified-index-fingerprint'))
+        before=self.hashes();dest=self.root/'Exports'/'with-title.zip';out.export_package(self.folder,'PTT2','Sample','2',dest)
+        self.assertEqual(before,self.hashes())
+        with zipfile.ZipFile(dest) as z:self.assertIn('Index note title',z.read('index.html').decode('utf-8'))
+
     def test_scoped_zip_has_no_outside_data_and_source_is_unchanged(self):
         before=self.hashes();dest=self.root/'Exports'/'subtree.zip';result=out.export_package(self.folder,'PTT2','Sample','2',dest)
         self.assertEqual(before,self.hashes());self.assertEqual(result['saved_articles'],2);self.assertGreater(result['incomplete'],0)
@@ -115,3 +125,17 @@ class OutputTests(unittest.TestCase):
         target=self.root/'form.json';target.write_text(json.dumps({'site':'PTT2','user':'old-account','password':'old-password','board':'Sample'}),encoding='utf-8')
         with patch.object(local_state,'SETTINGS',target):self.assertEqual(local_state.load_preferences(),{'site':'PTT2','user':'old-account','board':'Sample'})
         self.assertEqual(json.loads(target.read_text(encoding='utf-8')),{'site':'PTT2','user':'old-account','board':'Sample'})
+
+
+class OfflineVersionPackageV312Tests(unittest.TestCase):
+ setUp=OutputTests.setUp
+ hashes=OutputTests.hashes
+ def test_old_version_pointer_survives_zip_without_source_changes(self):
+  with closing(app.database(self.folder)) as db:
+   n=next(n for n in d.entries(db,'PTT2','Sample') if n['path']=='2-1')
+   db.execute("UPDATE digest_entries SET title='new metadata',fingerprint=? WHERE path='2-1'",('z'*64,));db.commit();d.restore_retained(db,'PTT2','Sample')
+  before=self.hashes();dest=self.root/'Exports'/'old-version.zip';out.export_package(self.folder,'PTT2','Sample','2',dest)
+  self.assertEqual(before,self.hashes())
+  with zipfile.ZipFile(dest) as z:
+   html=z.read('index.html').decode('utf-8');self.assertIn('離線版本',html)
+   self.assertTrue(any('保留的離線舊版本' in z.read(name).decode('utf-8') for name in z.namelist() if name.endswith('.html')))

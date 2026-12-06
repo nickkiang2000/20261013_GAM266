@@ -2,6 +2,7 @@
 import base64
 import errno
 import hmac
+import hashlib
 import json
 import logging
 import secrets
@@ -24,7 +25,7 @@ from local_state import LOG_DIRECTORY, private_directory, JobLog, load_preferenc
 from manual_archive import check_ansi_target, prepare_ansi_article, store_ansi_article
 
 ROOT = Path(__file__).resolve().parent
-APP_VERSION = 'v3.1.7'
+APP_VERSION = 'v3.1.14'
 LOCAL_PORT = 18761
 TOKEN = secrets.token_urlsafe(32)
 REPAIR_KEY = secrets.token_bytes(32)
@@ -442,6 +443,7 @@ def repair_targets(root, aid):
 
 
 def repair_article(data, *, commit):
+    if data.get('content_kind')=='digest':return repair_digest_article(data,commit=commit)
     root = repair_root(data['root'])
     folder = Path(data['folder']).resolve()
     site, board, index, aid = (data[key] for key in ('site', 'board', 'index', 'aid'))
@@ -480,6 +482,53 @@ def repair_article(data, *, commit):
     return {'index_url': f'/reader/{reader}/index.html', 'folder': str(folder)}
 
 
+def repair_digest_article(data, *, commit):
+    from manual_archive import check_digest_target,prepare_digest_ansi,store_digest_ansi
+    import digest_archive as store
+    root=repair_root(data['root']);folder=Path(data['folder']).resolve()
+    site,board,path,fp=(data.get(key) for key in ('site','board','path','fingerprint'))
+    if (folder!=root and folder.parent!=root) or not (folder/'articles.sqlite3').is_file():raise ValueError('所選文章的備份資料夾已無法辨識')
+    if site not in SITES or not isinstance(board,str) or not valid_board(site,board) or not isinstance(path,str) or not isinstance(fp,str):raise ValueError('精華區匯入目標無效')
+    raw=base64.b64decode(data['file'],validate=True)
+    if not 0<len(raw)<=MAX_ANSI_BYTES:raise ValueError('請選擇 4 MB 以下的 ANSI 檔')
+    filename=data.get('filename','')
+    with closing(sqlite3.connect((folder/'articles.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
+        db.execute('BEGIN')
+        node=check_digest_target(db,site,board,path,fp,'manual-ansi/'+hashlib.sha256(raw).hexdigest()+'.ans')
+    post=prepare_digest_ansi(raw,site,board,node,filename=filename)
+    identity=json.dumps(['digest',str(root),str(folder),site,board,path,fp,filename,post['manual_ansi']['original']]).encode()
+    ticket=hmac.digest(REPAIR_KEY,identity,'sha256').hex()
+    if not commit:
+        lines=post['full_content'].splitlines()
+        excerpt='\n'.join(lines if len(lines)<=18 else lines[:12]+['〔中間省略；原檔會完整保留〕']+lines[-6:])
+        return dict(ticket=ticket,title=node.get('display_title') or node['title'],folder=str(folder),line_count=len(lines),preview_content=excerpt[:3000],**post['manual_ansi'])
+    if not isinstance(data.get('ticket'),str) or not hmac.compare_digest(data['ticket'],ticket):raise ValueError('檔案或目的地已變更，請重新預覽')
+    with LOCK:
+        if STATE['running']:return None
+        with closing(database(folder)) as db:
+            store.schema(db);db.commit()
+            store_digest_ansi(db,raw,post,folder,site,board,path,fp)
+            job=JobLog();job.event('start',version=APP_VERSION,operation='digest_manual_import',site=site,board=board,path=path)
+            job.event('digest_manual_import',path=path,fingerprint=fp,original=post['manual_ansi']['original'],automatic_verification=False)
+            try:
+                result=store.refresh_offline(db,folder,site,board)
+                publish_library_portal(folder,job)
+                nodes=store.entries(db,site,board);issues=[dict(index=n['path'],stage='精華區',message=n['reason']) for n in nodes if n['status']=='failed']
+                STATE.update(result,digest_nodes=nodes,digest_revision=STATE.get('digest_revision',0)+1,
+                    operation='digest',content_kind='digest_refresh',phase='done',task_id=secrets.token_urlsafe(12),result='pending' if issues else 'done',
+                    digest_context=dict(site=site,board=board,folder=str(root)),folder=str(folder),log_path=str(job.path),
+                    saved=0,updated=1,skipped=0,scanned=0,unresolved=len(issues),issues=issues,
+                    digest_last_failed_path=None,digest_last_failed_reason=None,digest_last_failed_targets=[],
+                    message='已匯入人工 ANSI 並完成離線內容重整；此篇未經自動全文讀取核對')
+                job.event('finish',result=STATE['result'],manual_imported=1,unresolved=len(issues))
+            except (OSError,sqlite3.Error) as exc:
+                job.error('digest_manual_export',exc);job.event('finish',result='export_failed',manual_imported=1)
+                return dict(index_url=None,folder=str(folder))
+        reader=secrets.token_urlsafe(24);READERS[reader]=folder
+        STATE.update(index_path=str(folder/'index.html'),index_url=f'/reader/{reader}/index.html')
+    return dict(index_url=f'/reader/{reader}/index.html',folder=str(folder))
+
+
 def digest_export_progress(stage,done,total):
     if STATE.get('export_stage')!=stage:
         timings=dict(STATE.get('export_timings') or {})
@@ -512,6 +561,9 @@ def publish_archive(db, folder, job=None, *, force=False):
     STATE['phase'] = 'export'
     publish_color_checks(db, folder)
     stats = {}
+    from archive_maintenance import resolve_fulfilled_read_issues
+    fulfilled=resolve_fulfilled_read_issues(db,folder)
+    if job and fulfilled:job.event('fulfilled_read_issues_resolved',articles=fulfilled)
     evidence = issue_records.log_evidence(db, job.path.parent if job else LOG_DIRECTORY)
     issue_records.resolve_stale_index_issues(db, evidence)
     resolved=issue_records.resolve_stale_ccns_local_issues(db,evidence,job.path.parent if job else LOG_DIRECTORY)
@@ -573,6 +625,11 @@ def export_existing(folder, content_kind="articles", site=None, board=None, *, c
                 STATE.update(index_path=str(folder/'index.html'),index_url=f'/reader/{token}/index.html')
             else:count = publish_archive(db, folder, job=job, force=True)
         STATE['message'] = '離線內容重整完成。'
+        if content_kind=='digest':
+            recovery=STATE.get('offline_restoration',{})
+            STATE['message']+=' 恢復正文入口 '+str(recovery.get('restored_articles',0))+' 項、階層 '+str(recovery.get('restored_directories',0))+' 項；舊版本連結 '+str(recovery.get('linked_versions',0))+' 份。'
+            STATE['message']+=' 已修復目錄狀態 '+str(len(recovery.get('finalized_directories') or []))+' 個。'
+            job.event('offline_restoration',**recovery)
         result = 'done'
         job.event('finish', exported=count, html_written=STATE['html_written'], content_kind=content_kind, digest_offline_items=STATE.get('digest_offline_items') if content_kind=='digest' else None)
     except Exception as exc:
@@ -641,8 +698,11 @@ def download_article(api, db, site, board, aid, *, source_index=None, existing=N
         STATE['message'] = f'編號 {source_index} 上次逐頁接縫中斷，本次直接逐行讀取'
         api.capture_mode = 'line'
         api.wrapped_line_retry = True
+    from board_session import BoardSession as SessionType
+    shared_retry = site != 'CCNS' and isinstance(api, SessionType)
+    if resume_line and shared_retry:STATE['message'] = f'編號 {source_index} 使用共用24列讀取接回未完成文章'
     try:
-        post = read_colored_post(api, board, aid)
+        post = api.read_shared_colored_post(board, aid, source_index=source_index) if resume_line and shared_retry else read_colored_post(api, board, aid)
     except BridgeNavigationError as exc:
         if page_first:
             with db:
@@ -658,16 +718,16 @@ def download_article(api, db, site, board, aid, *, source_index=None, existing=N
                        'page_seconds': round(time.monotonic() - read_started, 3)}
         if STOP.is_set():
             raise DownloadStopped() from exc
-        STATE['message'] = f'編號 {source_index} 逐頁未通過，正在改用逐行重讀'
+        STATE['message'] = f'編號 {source_index} 逐頁未通過，正在使用共用24列讀取' if shared_retry else f'編號 {source_index} 逐頁未通過，正在改用逐行重讀'
         retry_started = time.monotonic()
         api.wrapped_line_retry = True
-        failed_page['retry_reader'] = 'screen_overlap_24'
+        failed_page['retry_reader'] = 'shared_24_page_then_overlap' if shared_retry else 'screen_overlap_24'
         try:
             api.capture_mode = 'line'
             current = api.get_post(board, index=source_index, query=True)
             if current.get('index') != source_index or current.get('aid') != aid or current.get('is_lock'):
                 raise ArticleReadError('改用逐行前無法確認仍為同一篇可讀文章')
-            post = read_colored_post(api, board, aid)
+            post = api.read_shared_colored_post(board, aid, source_index=source_index) if shared_retry else read_colored_post(api, board, aid)
         except Exception as retry_error:
             failed_page.update(line_result='failed', line_seconds=round(time.monotonic() - retry_started, 3))
             retry_error.capture_diagnostics = dict(getattr(retry_error, 'capture_diagnostics', {}),
@@ -1597,6 +1657,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path in ('/repair-targets', '/repair-preview', '/repair-import'):
                 try:
                     if self.path == '/repair-targets':
+                        if data.get('content_kind')=='digest':
+                            from manual_archive import digest_import_targets
+                            return self.reply(200,json.dumps(dict(targets=digest_import_targets(repair_root(data['root']))),ensure_ascii=False))
                         aid = data.get('aid', '').strip().removeprefix('#')
                         if aid and not re.fullmatch(r'[A-Za-z0-9_-]{8}', aid):
                             raise ValueError('請輸入 8 碼 AID，或留空顯示全部')

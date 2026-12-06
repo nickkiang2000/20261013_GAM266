@@ -106,3 +106,33 @@ class ArchiveInterfaceTests(unittest.TestCase):
             with closing(app.database(folder)) as db:self.assertEqual(db.execute('SELECT * FROM articles').fetchall(),original)
             event=next(call for call in job.event.call_args_list if call.args[0]=='offline_records')
             self.assertEqual(event.kwargs['unreadable'],0);self.assertEqual(event.kwargs['readable_with_history'],1)
+
+
+class DigestHeaderFidelityTests(unittest.TestCase):
+    def render_fixture(self,content):
+        import digest_archive as d
+        from tests.test_digest import node
+        tmp=self.enterContext(tempfile.TemporaryDirectory());folder=Path(tmp)
+        with closing(app.database(folder)) as db:
+            d.save_directory(db,'PTT2','Fixture','',[node('1',title='Directory label')]);n=d.entries(db,'PTT2','Fixture')[0]
+            rows=content.splitlines()
+            post=dict(full_content=content,title='Directory label',ansi_lines={str(i):[[r,['f2']]] for i,r in enumerate(rows)},ansi_coverage={'total':len(rows),'matched':len(rows)},ansi_diagnostics={'reached_end':True})
+            d.save_body(db,'PTT2','Fixture',n,post)
+            before=db.execute('SELECT data FROM digest_bodies').fetchall()
+            d.export_digest(db,folder,'PTT2','Fixture')
+            self.assertEqual(db.execute('SELECT data FROM digest_bodies').fetchall(),before)
+            return (folder/'digest'/d.article_name('PTT2','Fixture',n)).read_text(encoding='utf-8')
+    def test_headerless_source_does_not_gain_title_or_board_metadata(self):
+        html=self.render_fixture('Original first line\nColored body without a header')
+        self.assertNotIn('<dl class="article-meta">',html)
+        self.assertIn('Original first line',html);self.assertIn('Colored body without a header',html)
+        self.assertIn('class="ansi-run f2"',html);self.assertIn('id="back"',html)
+    def test_partial_header_is_preserved_without_inventing_missing_fields(self):
+        html=self.render_fixture('標題 Source line\nBody without author or time')
+        self.assertNotIn('<dl class="article-meta">',html)
+        self.assertIn('Source line',html);self.assertIn('Body without author or time',html)
+    def test_genuine_standard_header_remains_visible(self):
+        html=self.render_fixture('作者 FixtureUser 看板 Fixture\n標題 Directory label\n時間 Sat Dec 5 01:00:00 2026\n────────────────\nOriginal body')
+        self.assertIn('<dl class="article-meta">',html)
+        self.assertIn('<dt>作者</dt>',html);self.assertIn('FixtureUser',html)
+        self.assertIn('<dt>標題</dt>',html);self.assertIn('Original body',html)

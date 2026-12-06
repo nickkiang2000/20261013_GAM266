@@ -60,3 +60,85 @@ class CCNSManualTests(unittest.TestCase):
             self.assertTrue(json.loads(db.execute('SELECT data FROM article_revisions').fetchone()[0])['manual_ansi'])
             page=archive.color_article('CCNS','B.A.95','test',old,old['full_content'],'')
             self.assertIn('SBulletin',page)
+
+
+class DigestManualTests(unittest.TestCase):
+    def setUp(self):
+        import digest_archive as d
+        from tests.test_digest import node
+        self.folder=Path(self.enterContext(tempfile.TemporaryDirectory()))/'PTT2_Fixture'
+        self.db=self.enterContext(closing(app.database(self.folder)))
+        d.schema(self.db);d.save_directory(self.db,'PTT2','Fixture','',[node('1','directory')])
+        d.save_directory(self.db,'PTT2','Fixture','1',[node('1-1')]);self.db.commit()
+        self.node=d.entries(self.db,'PTT2','Fixture')[1]
+        self.raw='\x1b[31m原始無版頭正文\x1b[0m\n第二行'.encode()
+        self.payload=dict(content_kind='digest',root=str(self.folder.parent),folder=str(self.folder),site='PTT2',board='Fixture',
+            path='1-1',fingerprint=self.node['fingerprint'],filename='PTT2_Fixture_digest_1-1.ans',file=__import__('base64').b64encode(self.raw).decode())
+        self.enterContext(patch.object(app,'STATE',dict(running=False)))
+        self.enterContext(patch('local_state.LOG_DIRECTORY',self.folder.parent/'log'))
+    def prepare(self,raw=None,filename='PTT2_Fixture_digest_1-1.ans'):
+        from manual_archive import prepare_digest_ansi
+        return prepare_digest_ansi(raw or self.raw,'PTT2','Fixture',self.node,filename=filename)
+    def store(self,post=None,raw=None):
+        from manual_archive import store_digest_ansi
+        return store_digest_ansi(self.db,raw or self.raw,post or self.prepare(),self.folder,'PTT2','Fixture','1-1',self.node['fingerprint'])
+    def test_headerless_import_is_manual_and_managed_refresh_preserves_content(self):
+        import digest_archive as d
+        from manual_archive import digest_import_targets
+        before=self.folder.joinpath('articles.sqlite3').read_bytes()
+        preview=app.repair_article(self.payload,commit=False)
+        self.assertEqual(before,self.folder.joinpath('articles.sqlite3').read_bytes())
+        self.assertEqual(len(digest_import_targets(self.folder.parent)),1)
+        result=app.repair_article(dict(self.payload,ticket=preview['ticket']),commit=True)
+        post=d.body(self.db,'PTT2','Fixture',self.node)
+        self.assertTrue(result['index_url']);self.assertTrue(post['manual_ansi'])
+        self.assertNotIn('ansi_coverage',post);self.assertFalse(d.verified_body(post));self.assertTrue(d.retained_body(post))
+        self.assertEqual(post['full_content'],'原始無版頭正文\n第二行')
+        self.assertEqual((self.folder/post['manual_ansi']['original']).read_bytes(),self.raw)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM articles').fetchone()[0],0)
+        current=next(n for n in d.entries(self.db,'PTT2','Fixture') if n['path']=='1-1')
+        self.assertTrue(current['manual_ansi']);self.assertTrue(current['complete'])
+        html=(self.folder/'digest'/d.article_name('PTT2','Fixture',self.node)).read_text(encoding='utf-8')
+        self.assertIn('人工 ANSI 匯入',html);self.assertNotIn('class="article-metaline"',html)
+        self.assertEqual(digest_import_targets(self.folder.parent),[])
+    def test_wrong_filename_controls_directory_and_changed_identity_are_rejected(self):
+        from manual_archive import check_digest_target
+        for name in ('PTT2_Fixture_digest_1-2.ans','PTT_Fixture_digest_1-1.ans','wrong.ans'):
+            with self.subTest(name=name),self.assertRaises(ValueError):self.prepare(filename=name)
+        with self.assertRaises(ValueError):self.prepare(b'\x1b[2Jbody')
+        with self.assertRaises(ValueError):self.prepare(b'  \n  ')
+        with self.assertRaises(ValueError):check_digest_target(self.db,'PTT2','Fixture','1',self.node['fingerprint'])
+        with self.assertRaises(ValueError):check_digest_target(self.db,'PTT2','Fixture','1-1','0'*64)
+    def test_commit_ticket_and_fingerprint_are_rechecked_before_mutating(self):
+        import digest_archive as d
+        preview=app.repair_article(self.payload,commit=False)
+        with self.assertRaises(ValueError):app.repair_article(dict(self.payload,ticket='wrong'),commit=True)
+        with self.db:self.db.execute("UPDATE digest_entries SET fingerprint=? WHERE path='1-1'",('0'*64,))
+        with self.assertRaises(ValueError):app.repair_article(dict(self.payload,ticket=preview['ticket']),commit=True)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM digest_bodies').fetchone()[0],0)
+    def test_auto_body_is_never_overwritten_and_manual_versions_survive_auto_replacement(self):
+        import digest_archive as d
+        from manual_archive import check_digest_target
+        original=self.store()
+        automatic=dict(capture_version=1,full_content='原始無版頭正文\n第二行',ansi_coverage=dict(matched=2,total=2),ansi_diagnostics=dict(reached_end=True),pass_format_check=True)
+        d.save_body(self.db,'PTT2','Fixture',self.node,automatic)
+        self.assertEqual(original.read_bytes(),self.raw)
+        old=json.loads(self.db.execute('SELECT data FROM digest_body_revisions').fetchone()[0])
+        self.assertTrue(old['manual_ansi'])
+        self.assertFalse(d.entries(self.db,'PTT2','Fixture')[1]['manual_ansi'])
+        with self.assertRaises(ValueError):check_digest_target(self.db,'PTT2','Fixture','1-1',self.node['fingerprint'])
+        self.assertEqual(d.body(self.db,'PTT2','Fixture',self.node),automatic)
+    def test_failed_automatic_read_keeps_manual_body_and_modified_import_creates_history(self):
+        import digest_archive as d
+        original=self.store();post=d.body(self.db,'PTT2','Fixture',self.node)
+        with self.assertRaises(ValueError):d.save_body(self.db,'PTT2','Fixture',self.node,dict(full_content='partial'))
+        self.assertEqual(d.body(self.db,'PTT2','Fixture',self.node),post)
+        d.status(self.db,'PTT2','Fixture','1-1','failed','synthetic recheck failed')
+        raw='another complete manual body'.encode();self.store(self.prepare(raw),raw)
+        self.assertEqual(original.read_bytes(),self.raw)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM digest_body_revisions').fetchone()[0],1)
+
+    def test_unverified_directory_is_not_a_manual_import_target(self):
+        from manual_archive import check_digest_target
+        with self.db:self.db.execute("UPDATE digest_directories SET complete=0 WHERE path='1'")
+        with self.assertRaises(ValueError):check_digest_target(self.db,'PTT2','Fixture','1-1',self.node['fingerprint'])

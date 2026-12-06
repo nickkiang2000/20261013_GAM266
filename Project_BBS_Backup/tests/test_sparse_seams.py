@@ -16,6 +16,27 @@ from manual_archive import prepare_ansi_article, store_ansi_article
 
 
 class SparseSeamTests(unittest.TestCase):
+    def wrapped_capture(self):
+        c=ScrollCapture();prefix='x'*78
+        wrap=(prefix+'\\',((prefix,()),('\\',('f7','hl'))))
+        c.previous=[wrap,('tail',())]+[('',())]*12+[('one anchor',())]+[('',())]*8
+        c.rows=c.previous[:];c.last_range=(42,63);c.revision=7;c.offsets.extend([0,0])
+        return c
+    def test_complete_wrap_can_leave_sparse_view_with_different_source_advances(self):
+        c=self.wrapped_capture();current=c.previous[2:]+[('',())]*2
+        self.assertEqual(c.source_advance_seam(current,43,65),[(21,0)])
+        self.assertEqual(c.range_reconciliations[-1]['method'],'complete_wrap_crossing')
+    def test_sparse_wrap_crossing_cannot_guess_numbering_colors_or_incomplete_wrap(self):
+        for defect in ('extent','history','glyph','paint','halfwrap','blank'):
+            c=self.wrapped_capture();current=c.previous[2:]+[('',())]*2
+            if defect=='extent':last=66
+            else:last=65
+            if defect=='history':c.offsets.clear()
+            if defect=='glyph':current[12]=('changed',())
+            if defect=='paint':current[12]=('one anchor',(('one anchor',('b1',)),))
+            if defect=='halfwrap':current=c.previous[1:]+[('',())]
+            if defect=='blank':c.previous[14]=('',());current=c.previous[2:]+[('',())]*2
+            with self.subTest(defect=defect):self.assertEqual(c.source_advance_seam(current,43,last),[])
     def capture(self):
         c=ScrollCapture();c.previous=[('',())]*6+[('only anchor',())]+[('',())]*16
         c.rows=c.previous[:];c.last_range=(5,27);c.revision=3

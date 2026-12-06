@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from ansi_capture import ColorScreen, SGR
 
 
-def parse_ansi_article(data):
+def parse_ansi_article(data, *, require_header=True):
     try:
         text = data.decode('utf-8-sig')
         encoding = 'UTF-8'
@@ -23,13 +23,14 @@ def parse_ansi_article(data):
     if any(ord(char) < 32 and char not in '\r\n\t' for char in plain):
         raise ValueError('此 ANSI 檔含有 SGR 配色以外的終端控制碼')
     header = plain.splitlines()
-    if len(header) < 2:
+    if require_header and len(header) < 2:
         raise ValueError('ANSI 檔缺少文章標頭')
-    author = re.match(r'^\s*作者\s*[:：]?\s*(\S.*)', header[0])
-    title = re.match(r'^\s*標題\s*[:：]?\s*(\S.*)', header[1])
-    if not author or not title:
+    if not plain.strip():raise ValueError('ANSI 檔沒有可保存的正文')
+    author = re.match(r'^\s*作者\s*[:：]?\s*(\S.*)', header[0]) if header else None
+    title = re.match(r'^\s*標題\s*[:：]?\s*(\S.*)', header[1]) if len(header)>1 else None
+    if require_header and (not author or not title):
         raise ValueError('無法從 ANSI 檔開頭確認作者和標題')
-    author_text = author[1].strip()
+    author_text = author[1].strip() if author else ''
     board = re.search(r'\s+(?:看板|站內)\s*[:：]?\s*([A-Za-z0-9_.-]+)\s*$', author_text)
 
     palette = ColorScreen(24)
@@ -49,7 +50,7 @@ def parse_ansi_article(data):
         if any(style for _, style in runs):
             colors[str(index)] = runs
     post = {'author': author_text[:board.start()].rstrip() if board else author_text,
-            'title': title[1].strip(), 'full_content': '\n'.join(lines),
+            'title': title[1].strip() if title else '', 'full_content': '\n'.join(lines),
             'ansi_lines': colors, 'pass_format_check': True, 'terminal_verified': True,
             'manual_ansi': {'encoding': encoding, 'decode_replacements': text.count('\ufffd')}}
     if len(header)>2:
@@ -57,6 +58,76 @@ def parse_ansi_article(data):
         date=re.fullmatch(r'\s*時間\s*[:：]?\s*(.*?)\s*',header[2])
         if date and parse_date(date[1]):post['date']=date[1]
     return board[1] if board else None, post
+
+
+def check_digest_target(db, site, board, path, fingerprint, original=None):
+    """Bind an import to the current directory identity, never a guessed AID."""
+    import digest_archive as store
+    if store.parse_paths(path)!=[path] or not re.fullmatch(r'[0-9a-f]{64}',fingerprint):
+        raise ValueError('精華區數字路徑或項目識別無效')
+    node=next((n for n in store.entries(db,site,board) if n['path']==path),None)
+    if not node or node['fingerprint']!=fingerprint or node['kind']!='article':
+        raise ValueError('精華區項目已變更，請重新查找並預覽')
+    if node['reason']=='索引建立，尚未核對實際目錄' or not db.execute('SELECT 1 FROM digest_directories WHERE site=? AND board=? AND path=? AND complete=1',(site,board,node['parent'])).fetchone():
+        raise ValueError('請先更新並核對此項目的實際目錄')
+    old=store.body(db,site,board,node)
+    same=bool(old and (old.get('manual_ansi') or {}).get('original')==original)
+    if node.get('recovered_locally') or node.get('offline_versions') or (node['status'] not in ('failed','discovered') and not same):
+        raise ValueError('請先核對實際目錄；只能匯入目前待查或缺正文的文章')
+    if old and not old.get('manual_ansi'):
+        raise ValueError('已有自動備份正文，人工匯入不覆蓋它')
+    return node
+
+
+def digest_import_targets(root):
+    import sqlite3
+    import digest_archive as store
+    targets=[]
+    for folder in (root,*(p for p in root.iterdir() if p.is_dir() and not p.is_symlink())):
+        if not (folder/'articles.sqlite3').is_file():continue
+        with closing(sqlite3.connect((folder/'articles.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:
+            db.execute('BEGIN')
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='digest_entries'").fetchone():continue
+            contexts=db.execute('SELECT DISTINCT site,board FROM digest_entries').fetchall()
+            for site,board in contexts:
+                for node in store.entries(db,site,board):
+                    if node['kind']!='article' or node['status'] not in ('failed','discovered'):continue
+                    try:check_digest_target(db,site,board,node['path'],node['fingerprint'])
+                    except ValueError:continue
+                    targets.append(dict(content_kind='digest',site=site,board=board,path=node['path'],fingerprint=node['fingerprint'],
+                        title=node.get('display_title') or node['title'],folder=str(folder),status='精華區待查／缺正文',reason=node['reason'],repairable=True))
+    return sorted(targets,key=lambda n:(n['site'],n['board'].casefold(),tuple(map(int,n['path'].split('-'))),n['folder']))
+
+
+def prepare_digest_ansi(data, site, board, node, *, filename):
+    expected=f"{site}_{board}_digest_{node['path']}.ans"
+    if filename!=expected:raise ValueError('請核對來源並將檔名命名為 '+expected)
+    source,post=parse_ansi_article(data,require_header=False)
+    post.update(digest_path=node['path'],title=post['title'] or node['title'])
+    post['manual_ansi'].update(kind='digest',site=site,target_board=board,path=node['path'],fingerprint=node['fingerprint'],
+        source_board=source,forwarded=bool(source and source.casefold()!=board.casefold()),
+        content_sha256=sha256(post['full_content'].encode()).hexdigest(),original=f'manual-ansi/{sha256(data).hexdigest()}.ans')
+    return post
+
+
+def store_digest_ansi(db, data, post, folder, site, board, path, fingerprint):
+    import digest_archive as store
+    original=folder/post['manual_ansi']['original']
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        node=check_digest_target(db,site,board,path,fingerprint,post['manual_ansi']['original'])
+        original.parent.mkdir(exist_ok=True)
+        if original.exists() and original.read_bytes()!=data:raise ValueError('原始 ANSI 檔核對失敗')
+        if not original.exists():
+            with NamedTemporaryFile(dir=original.parent,delete=False) as stream:
+                temp=Path(stream.name);stream.write(data)
+            try:temp.replace(original)
+            finally:temp.unlink(missing_ok=True)
+        store.preserve_body(db,site,board,node)
+        db.execute('INSERT OR REPLACE INTO digest_bodies VALUES(?,?,?,?,?)',(site,board,path,fingerprint,json.dumps(post,ensure_ascii=False)))
+        db.execute('INSERT OR REPLACE INTO digest_manual_imports VALUES(?,?,?,?,?)',(site,board,path,fingerprint,post['manual_ansi']['original']))
+        db.execute("UPDATE digest_entries SET status='saved',reason='人工 ANSI 匯入；未經自動全文讀取核對' WHERE site=? AND board=? AND path=?",(site,board,path))
+    return original
 
 
 def check_ansi_target(db, site, board, index, aid, original):
