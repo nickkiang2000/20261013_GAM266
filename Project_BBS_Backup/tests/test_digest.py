@@ -1550,3 +1550,59 @@ class DirectoryFinalizationV313Tests(unittest.TestCase):
         db=self.database();d.save_directory(db,'PTT2','NickBoy','',[node('1','directory')]);d.save_directory(db,'PTT2','NickBoy','1',[])
         self.assertEqual(d.reconcile_directory_completion(db,'PTT2','NickBoy'),['1'])
         self.assertTrue(d.entries(db,'PTT2','NickBoy')[0]['complete']);self.assertEqual(db.execute('SELECT count(*) FROM digest_bodies').fetchone()[0],0)
+
+
+class DigestV315Tests(unittest.TestCase):
+    scrolling=DigestV312Tests.scrolling
+    def setUp(self):
+        self.tmp=self.enterContext(tempfile.TemporaryDirectory());self.enterContext(patch('local_state.LOG_DIRECTORY',Path(self.tmp)))
+    def test_control_guide_changes_only_explicit_clock_and_online_fields(self):
+        from ansi_capture import CapturedLine
+        from digest_session import END
+        t,rows,keys=self.scrolling(first_personal=True);base=t.send
+        first=' 線上總人數 **u   20548';clock=' 中原標準時間 **t   12/06/2026 15:17:25 Sun'
+        rows[20]=CapturedLine(first,((first,('f6',)),));rows[21]=CapturedLine(clock,((clock,('f7','hl')),))
+        def send(key,accept):
+            if key==END+command.refresh:
+                value=' 線上總人數 **u   20541';rows[20]=CapturedLine(value,((value,('f6',)),))
+                value=clock.replace('15:17:25','15:17:27');rows[21]=CapturedLine(value,((value,('f7','hl')),))
+            return base(key,accept)
+        t.send=send;post=t.read_scrolling(node('2-4'))
+        self.assertIn(first,post['full_content']);self.assertIn(clock,post['full_content'])
+        self.assertEqual({f['kind'] for f in post['dynamic_fields']},{'station_online_users','station_control_clock'})
+        self.assertTrue(post['ansi_diagnostics']['reached_end'])
+    def test_movement_warning_footer_is_reader_state_and_preserves_complete_colored_body(self):
+        from board_session import article_footer,ArticleTargetUnit
+        from ansi_capture import CapturedLine
+        from digest_session import PAGE_DOWN,END
+        warning='▲此頁內容含移位碼,可能會顯示偽造的系統訊息 (←)離開'
+        text='瀏覽 第 8/9 頁 (78%) '+warning
+        self.assertTrue(article_footer(text)['movement_warning'])
+        self.assertTrue(ArticleTargetUnit(screens.Target.InPost,ready=lambda:True).is_match(text,'>'))
+        for bad in (text.replace('78%','178%'),text.replace('8/9','10/9'),text.replace('偽造的系統訊息','未知內容')):
+            self.assertIsNone(article_footer(bad))
+        t,rows,keys=self.scrolling();base=t.send
+        def send(key,accept):
+            base(END+command.refresh if key==PAGE_DOWN else key,accept)
+            if '此頁內容會依閱讀者不同' in t.screen:
+                footer=t.screen.splitlines()[-1];new=footer.split('▲')[0]+warning
+                t.screen='\n'.join(t.screen.splitlines()[:-1]+[new]);t.packed[-1]=CapturedLine(new,((new,('f7',)),))
+            self.assertTrue(reader(t.screen))
+        t.send=send;post=t.read_scrolling(node('10-38'))
+        self.assertEqual(post['full_content'],'\n'.join(map(str,rows)));self.assertTrue(post['ansi_diagnostics']['reached_end'])
+    def test_confirmed_restrictions_are_scope_identity_and_marker_bound(self):
+        import app
+        folder=Path(self.tmp)/'PTT2_Fixture'
+        with closing(app.database(folder)) as db:
+            d.schema(db);d.save_directory(db,'PTT2','Fixture','',[node('1',marker=')'),node('2','directory',marker=')')])
+            records=[dict(site='PTT2',board='Fixture',folder=str(folder),path=n['path'],kind=n['kind'],marker=n['marker'],fingerprint=n['fingerprint']) for n in d.entries(db,'PTT2','Fixture')]
+            file=Path(self.tmp)/'permissions.json';file.write_text(json.dumps(records),encoding='utf-8')
+            with patch.object(d,'RESTRICTIONS_FILE',file):
+                self.assertEqual(d.apply_confirmed_restrictions(db,'PTT2','Fixture'),['1','2'])
+                self.assertTrue(all(n['status']=='restricted' for n in d.entries(db,'PTT2','Fixture')))
+                with db:db.execute("UPDATE digest_entries SET marker='X' WHERE path='1'")
+                self.assertEqual(d.confirmed_restrictions(db,'PTT2','Fixture'),{'2':records[1]['fingerprint']})
+                d.status(db,'PTT2','Fixture','2','listed')
+                self.assertEqual(d.apply_confirmed_restrictions(db,'PTT2','Fixture'),[])
+                self.assertEqual(d.apply_confirmed_restrictions(db,'PTT2','Other'),[])
+            self.assertEqual(db.execute('SELECT count(*) FROM digest_bodies').fetchone()[0],0)

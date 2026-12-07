@@ -55,7 +55,8 @@ class Cursor:
    return not any(path==p or path.startswith(p+'-') for p in excluded) and (not included or any(path==p or path.startswith(p+'-') or p.startswith(path+'-') for p in included))
   def identity(n):
    # The station-generated i-index date is not the identity of another task.
-   return tuple(n[k] for k in fields if not (k=='source_date' and parent=='' and n['kind']=='index'))
+   generated=n['kind']=='index' or self.scope[0]=='CCNS' and n['kind']=='article' and n['editor']=='[尋夢使者]' and '精華區索引' in n['title'] and '精華區異動' not in n['title']
+   return tuple(n[k] for k in fields if not (k=='source_date' and parent=='' and generated))
   if previous is not None and previous!=current:
    row=self.db.execute('SELECT data FROM continuation_snapshots WHERE task=? AND path=?',(self.id,parent)).fetchone()
    old=json.loads(row[0]) if row else None

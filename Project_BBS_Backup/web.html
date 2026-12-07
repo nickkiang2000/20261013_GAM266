@@ -79,6 +79,7 @@ html[data-theme="light"] :is(.range-value,.folder-suffix) { background: #e7edf4;
                    gap: 8px; min-width: 0; border: 1px solid #343952; padding: 7px; }
 .download-action p { margin: 2px 0; }
 .test-action { margin-top: 8px; }
+.settings-column { min-width:0; display:grid; gap:12px; }
 .advanced-panel { background:#10121a; border:1px solid #343952; padding:12px; margin:0; }
 .advanced-panel > summary { font-size:1rem; color:#e5e7ef; }
 .advanced-feature { padding-top:10px; margin-top:10px; border-top:1px solid #343952; }
@@ -171,6 +172,7 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
 <button type="button" id="desktop-toggle" aria-pressed="false">啟用桌面通知</button>
 <button type="button" id="theme-toggle" aria-pressed="true">切換淺色</button></div></header>
 <main>
+<div class="settings-column">
 <form id="form" method="post" autocomplete="off" data-content-mode="articles">
 <input type="hidden" name="theme" value="dark">
 <div class="form-row login-fields">
@@ -217,7 +219,7 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
     </div>
 </div>
 </fieldset>
-<p id="ccns-note" hidden></p>
+<p id="ccns-note" class="hint wide" hidden></p>
 <div class="download-actions wide">
     <div class="download-action" id="digest-action" hidden><button type="button" id="digest-download">登入新下載</button><p id="digest-conditions" class="hint destination"></p></div>
     <div class="download-action">
@@ -236,25 +238,7 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
 <p id="rate-status" class="hint wide" hidden></p>
 
 </form>
-<section><div class="status-header"><h2>下載狀態</h2><button type="button" id="stop" disabled>停止</button></div>
-<p id="status" role="status">尚未開始</p>
-<div class="stage"><strong>1. 下載、配色與存檔</strong>
-<progress id="progress" aria-label="下載與掃描進度" hidden></progress>
-<ol class="pipeline" aria-label="已完成的處理步驟">
-    <li>本地讀取<strong id="local-count">—</strong></li>
-    <li>網站掃描<strong id="scan-count">—</strong></li>
-    <li>無更新<strong id="unchanged-count">0</strong></li>
-    <li>已更新<strong id="updated-count">0</strong></li>
-    <li>待查<strong id="color-count">0</strong></li>
-</ol>
-<p id="range-count"></p>
-<details id="issue-details" hidden><summary id="review-count">處理明細</summary><ul id="issues" class="issues" hidden></ul></details></div>
-<div class="stage"><strong>2. 建立離線 HTML</strong>
-<progress id="export-progress" aria-label="HTML 匯出進度" hidden></progress>
-<p id="export-count">等待下載結束</p><p class="destination" id="index-path"></p>
-<p class="destination"><a id="index-link" target="_blank" rel="noopener" hidden></a></p></div>
-<p id="timing" class="hint"></p><p id="log-path" class="hint destination"></p></section>
-<details class="wide advanced-panel" id="advanced-area"><summary>進階功能</summary>
+<details class="advanced-panel" id="advanced-area"><summary>進階功能</summary>
     <div class="advanced-feature" id="repair-area">
         <h3>匯入人工 ANSI 備份</h3><p id="repair-help" class="hint"></p>
         <div class="repair-search">
@@ -283,6 +267,25 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
 </div>
 <div class="advanced-feature" id="package-area" hidden><h3>精華區打包</h3><label>精華區打包資料夾<input id="package-path" placeholder="例如 2-9"></label><button type="button" id="package-export">匯出精華區 ZIP</button><p id="output-result" class="hint"></p></div>
 </details>
+</div>
+<section><div class="status-header"><h2>下載狀態</h2><button type="button" id="stop" disabled>停止</button></div>
+<p id="status" role="status">尚未開始</p>
+<div class="stage"><strong>1. 下載、配色與存檔</strong>
+<progress id="progress" aria-label="下載與掃描進度" hidden></progress>
+<ol class="pipeline" aria-label="已完成的處理步驟">
+    <li><span id="local-label">本地讀取</span><strong id="local-count">—</strong></li>
+    <li><span id="scan-label">網站掃描</span><strong id="scan-count">—</strong></li>
+    <li><span id="unchanged-label">無更新</span><strong id="unchanged-count">0</strong></li>
+    <li><span id="updated-label">已更新</span><strong id="updated-count">0</strong></li>
+    <li>待查<strong id="color-count">0</strong></li>
+</ol>
+<p id="range-count"></p>
+<details id="issue-details" hidden><summary id="review-count">處理明細</summary><ul id="issues" class="issues" hidden></ul></details></div>
+<div class="stage"><strong>2. 建立離線 HTML</strong>
+<progress id="export-progress" aria-label="HTML 匯出進度" hidden></progress>
+<p id="export-count">等待下載結束</p><p class="destination" id="index-path"></p>
+<p class="destination"><a id="index-link" target="_blank" rel="noopener" hidden></a></p></div>
+<p id="timing" class="hint"></p><p id="log-path" class="hint destination"></p></section>
 </main>
 <aside id="notice" class="notice" hidden>
     <button type="button" id="close-notice" aria-label="關閉提醒">×</button>
@@ -348,7 +351,7 @@ function updateDownloadButtons() {
     testButton.disabled = running || Boolean(limit);
     updateRepairButtons();
     document.getElementById('shutdown-app').disabled=running;
-    for(const id of ['digest-download'])document.getElementById(id).disabled=running || Boolean(limit) || form.elements.site.value==='CCNS';
+    for(const id of ['digest-download'])document.getElementById(id).disabled=running || Boolean(limit);
     form.elements.backup_mode.disabled=running;
     document.getElementById('digest-all').disabled=running||digestUpdateOnly();
     const status = document.getElementById('rate-status');
@@ -518,7 +521,7 @@ function updateFormSummary() {
     form.elements.test_short_terminal.disabled = ccns;
     const ccnsDigest=ccns&&contentKindValue()==='digest';
     document.getElementById('ccns-note').hidden=!ccnsDigest;
-    document.getElementById('ccns-note').textContent=ccnsDigest?'CCNS 精華區尚未支援線上下載。目錄欄位、系統索引與異動文章格式不同，不能以名稱或固定編號套用 PTT 的索引流程。':'';
+    document.getElementById('ccns-note').textContent=ccnsDigest?'CCNS「僅更新目錄」只讀系統索引快速更新清單，不逐層巡訪；下載所選範圍時再核對實際項目、權限與編選／日期。離線首頁預設隱藏編選／日期，子資料夾預設顯示，可按 f 切換。':'';
 
     const {start, direction, site, board, count, folder, backup_mode,
         test_aid, test_capture_mode, test_short_terminal} = form.elements;
@@ -751,10 +754,10 @@ async function send(path, data) {
 }
 
 function updateRepairButtons() {
-    document.getElementById('repair-find').disabled = repairBusy;
-    repairTarget.disabled = repairBusy || !repairTargets.length;
-    repairRoot.disabled = repairFile.disabled = repairBusy;
-    repairPreview.disabled = repairBusy || !repairTarget.value || repairTargets[Number(repairTarget.value)]?.repairable === false || !repairFile.files.length;
+    document.getElementById('repair-find').disabled = running || repairBusy;
+    repairTarget.disabled = running || repairBusy || !repairTargets.length;
+    repairRoot.disabled = repairFile.disabled = running || repairBusy;
+    repairPreview.disabled = running || repairBusy || !repairTarget.value || repairTargets[Number(repairTarget.value)]?.repairable === false || !repairFile.files.length;
     repairConfirm.disabled = repairBusy || running || !repairDraft;
 }
 
@@ -951,13 +954,6 @@ async function refresh() {
             showNotice(state.wait_kind === 'rate_limit' ? '站方限速' : '看板暫時關閉', state.message, waitId);
         }
     }
-    const followChanged=syncDigestFollow(state);
-    if((state.operation==='digest'||state.content_kind==='digest_refresh')&&state.digest_context&&digestContextKey(state.digest_context)===digestContextKey(digestConfig())&&Array.isArray(state.digest_nodes)&&!(state.phase==='prepare'&&!state.digest_nodes.length&&currentDigestNodes.length)){
-        const version=state.task_id+':'+state.digest_revision;
-        if(version!==digestLiveVersion){digestLiveVersion=version;++digestTreeRequest;digestLoadedContext=digestContextKey(digestConfig());renderDigestTree(state.digest_nodes,true);}
-    }
-    if(followChanged&&currentDigestNodes.length)renderDigestTree(currentDigestNodes,true);
-    positionDigestFollow(followChanged);
     if (finished) {checkPending();if(state.operation==='digest'||state.content_kind==='digest_refresh')loadDigestTree();}
     if(state.operation==='digest' && state.digest_progress){const d=state.digest_progress;setText('digest-summary',`目前：${d.current||'根目錄'} · 發現 ${d.discovered||0} 項（含 ${d.directories||0} 個資料夾） · 已保存正文 ${d.saved||0} 篇 · 無權限 ${d.restricted||0} 項 · 下載待查 ${d.failed||0} 篇`);}
     queueIssueNotices(state);
@@ -994,10 +990,15 @@ async function refresh() {
         }
     }
     setText('scan-count', scan);
-    setText('range-count', [range, state.reused_local ? `沿用本機 ${state.reused_local} 篇` : ''].filter(Boolean).join(' · '));
+    setText('range-count', [range, state.reused_local ? `沿用本機 ${state.reused_local} 篇` : '', state.operation==='digest' && state.digest_empty_count ? `僅標題／無正文 ${state.digest_empty_count} 項` : ''].filter(Boolean).join(' · '));
     setText('local-count', state.local_count ?? '—');
     if(state.operation==='digest')setText('scan-count',`${state.scanned||0} 項`);
-    setText('unchanged-count', state.operation==='digest'?(state.skipped??0):(state.skipped??0));
+    const digestTask = state.operation==='digest';
+    setText('local-label',digestTask?'本地清單':'本地讀取');
+    setText('scan-label',digestTask?'已盤點項目':'網站掃描');
+    setText('unchanged-label',digestTask?'沿用正文':'無更新');
+    setText('updated-label',digestTask?'已保存正文':'已更新');
+    setText('unchanged-count',digestTask?(state.reused_local??0):(state.skipped??0));
     setText('updated-count', state.updated ?? 0);
     setText('color-count', state.unresolved ?? 0);
     const versionWarning = document.getElementById('version-warning');
@@ -1036,6 +1037,18 @@ async function refresh() {
         issues.hidden = !issueList.length;
         issueSignature = signature;
     }
+    // Give the lightweight status paint a turn before rebuilding the tree.
+    await new Promise(resolve => setTimeout(resolve,0));
+    if(request!==refreshApplied)return;
+    const previousParent=digestFollow?.parent;
+    const previousSelection=digestFollow?.selectionKey;
+    const followChanged=syncDigestFollow(state);
+    if((state.operation==='digest'||state.content_kind==='digest_refresh')&&state.digest_context&&digestContextKey(state.digest_context)===digestContextKey(digestConfig())&&Array.isArray(state.digest_nodes)&&!(state.phase==='prepare'&&!state.digest_nodes.length&&currentDigestNodes.length)){
+        const version=state.task_id+':'+state.digest_revision;
+        if(version!==digestLiveVersion){digestLiveVersion=version;++digestTreeRequest;digestLoadedContext=digestContextKey(digestConfig());renderDigestTree(state.digest_nodes,true);}
+    }
+    if(followChanged&&currentDigestNodes.length&&(previousParent!==digestFollow?.parent||previousSelection!==digestFollow?.selectionKey))renderDigestTree(currentDigestNodes,true);
+    positionDigestFollow(followChanged);
     setText('output-result',state.operation==='output'?state.message:'');
     for(const id of ['package-export','digest-pending-fill'])document.getElementById(id).disabled=state.running||(id==='digest-pending-fill'&&digestUpdateOnly());
     const digestExport=state.operation==='digest'||state.content_kind==='digest_refresh';
@@ -1314,7 +1327,6 @@ let digestTreeRequest=0;
 async function loadDigestTree(){
     digestLiveVersion='';
     const ticket=++digestTreeRequest;const data=digestConfig();
-    if(data.site==='CCNS'){digestTreeRequest++;digestLoadedContext='';renderDigestTree([]);setText('digest-summary','CCNS 精華區尚未支援線上下載。');return;}
     if(!data.board || !data.folder)return;
     try{
         const response=await fetch('/digest/tree',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:JSON.stringify(data)});
@@ -1344,7 +1356,7 @@ function updateDigestConditions(){
     document.getElementById('digest-pending-fill').disabled=update;
     document.getElementById('digest-download').textContent=update?'登入更新':'登入新下載';
     const excludes=(!all&&!update&&digestExcludedPaths.size)?' · 排除 '+Array.from(digestExcludedPaths).join(',')+'（含所有子層）':'';
-    const selection=all?'全部可存取精華區':update?'全區目錄更新（不下載一般正文）':(digestSelection().included.join(', ')||'尚未指定數字路徑')+'（含所有子層）';
+    const selection=all?'全部可存取精華區':update?(form.elements.site.value==='CCNS'?'索引清單更新（不巡訪子目錄、不下載一般正文）':'全區目錄更新（不下載一般正文）'):(digestSelection().included.join(', ')||'尚未指定數字路徑')+'（含所有子層）';
     setText('digest-conditions',`${selection}${excludes} · ${backupLabel(form.elements.backup_mode.value)} · ${rootFolder(form.elements.folder.value)}\\${form.elements.site.value}_${form.elements.board.value}`);
 }
 for(const id of ['digest-all'])document.getElementById(id).addEventListener('change',()=>{updateDigestConditions();renderDigestTree(currentDigestNodes);});
@@ -1390,7 +1402,10 @@ document.getElementById('digest-exclude-issue').onclick=async()=>{
 document.getElementById('digest-download').onclick=()=>launchDigest('download');
 for(const name of ['site','board','folder'])form.elements[name].addEventListener('change',()=>{if(contentKind.value==='digest')loadDigestTree();});
 
+let statusPolling=false;
 async function pollStatus() {
+    if(statusPolling)return;
+    statusPolling=true;
     try {
         await refresh();
     } catch {
@@ -1398,7 +1413,7 @@ async function pollStatus() {
         connectionLost = true;
         showNotice('無法連線到本機程式', '暫時無法取得下載狀態，請確認啟動視窗仍開著。',
             `local-connection-${Date.now()}`);
-    }
+    } finally {statusPolling=false;}
 }
 pollStatus();
 setInterval(pollStatus, 1000);

@@ -40,6 +40,36 @@ def mark_empty(db,site,board,path,expected_fingerprint,reason="使用者確認�
 
 
 CONFIRMATIONS_FILE=Path(__file__).resolve().parent/'private'/'digest-confirmations.json'
+RESTRICTIONS_FILE=Path(__file__).resolve().parent/'private'/'digest-restrictions.json'
+
+
+def confirmed_restrictions(db,site,board,folder=None):
+    if not RESTRICTIONS_FILE.is_file():return {}
+    if folder is None:
+        name=db.execute('PRAGMA database_list').fetchone()[2]
+        if not name:return {}
+        folder=Path(name).parent
+    records=json.loads(RESTRICTIONS_FILE.read_text(encoding='utf-8'))
+    if not isinstance(records,list):raise ValueError('權限確認佇列格式錯誤')
+    result={}
+    for r in records:
+        if r.get('site')!=site or r.get('board')!=board or Path(r.get('folder','')).resolve()!=Path(folder).resolve():continue
+        row=db.execute('SELECT path,kind,marker,fingerprint,status FROM digest_entries WHERE site=? AND board=? AND path=?',(site,board,r.get('path'))).fetchone()
+        n=dict(zip(('path','kind','marker','fingerprint','status'),row)) if row else None
+        if (not n or n['fingerprint']!=r.get('fingerprint') or n['kind']!=r.get('kind')
+                or n['marker']!=r.get('marker') or n['marker'] not in ('X',')')
+                or n['status'] not in ('failed','discovered','restricted') or db.execute('SELECT 1 FROM digest_bodies WHERE site=? AND board=? AND path=? AND fingerprint=?',(site,board,n['path'],n['fingerprint'])).fetchone()):continue
+        result[n['path']]=n['fingerprint']
+    return result
+
+
+def apply_confirmed_restrictions(db,site,board,folder=None):
+    confirmed=confirmed_restrictions(db,site,board,folder);changed=[]
+    with db:
+        for path,fp in confirmed.items():
+            changed.append(path)
+            db.execute("UPDATE digest_entries SET status='restricted',reason='使用者確認：目前帳號無權限' WHERE site=? AND board=? AND path=? AND fingerprint=?",(site,board,path,fp))
+    return changed
 
 
 def pending_confirmations(db,site,board,folder=None):
@@ -60,8 +90,36 @@ def pending_confirmations(db,site,board,folder=None):
 
 
 def confirmed_empty(db,site,board,node,pending=None):
+    if ccns_system_article(site,node):return False
     if read_started(db,site,board,node):return False
     return bool(db.execute('SELECT 1 FROM digest_annotations WHERE site=? AND board=? AND path=? AND fingerprint=?',(site,board,node['path'],node['fingerprint'])).fetchone()) or (pending or {}).get(node['path'])==node['fingerprint']
+
+
+def ccns_system_article(site,node):
+    return site=='CCNS' and not node.get('parent') and node.get('kind')=='article' and node.get('editor')=='[尋夢使者]' and any(t in node.get('title','') for t in ('精華區索引','精華區異動'))
+
+
+CCNS_RETRY_OPEN = '舊版 CCNS 開啟結果未確認，待重新下載'
+
+
+def repair_ccns_system_empty(db,site,board):
+    """Normal maintenance repairs old automatic no-response annotations only."""
+    fixed=[]
+    if site!='CCNS':return fixed
+    with db:
+        candidates=db.execute(
+            'SELECT path,fingerprint FROM digest_annotations WHERE site=? AND board=? AND reason LIKE ?',
+            (site,board,'僅標題，無正文〔CCNS 同連線%')).fetchall()
+        if not candidates:return fixed
+        marked=set(candidates)
+        for n in entries(db,site,board):
+            if (n['path'],n['fingerprint']) in marked and not body(db,site,board,n):
+                db.execute('DELETE FROM digest_annotations WHERE site=? AND board=? AND path=? AND fingerprint=?',(site,board,n['path'],n['fingerprint']))
+                if n['status']=='empty':
+                    db.execute('UPDATE digest_entries SET status=?,reason=? WHERE site=? AND board=? AND path=?',
+                               ('failed' if ccns_system_article(site,n) else 'discovered',CCNS_RETRY_OPEN,site,board,n['path']))
+                    fixed.append(n['path'])
+    return fixed
 
 
 def parse_index(content):
@@ -96,6 +154,10 @@ def parse_index(content):
 
 def save_index_skeleton(db,site,board,content):
     nodes=parse_index(content)
+    return save_index_nodes(db,site,board,nodes)
+
+
+def save_index_nodes(db,site,board,nodes):
     # Existing verified metadata and bodies remain authoritative until rechecked.
     with db:
         schema(db)
@@ -105,8 +167,8 @@ def save_index_skeleton(db,site,board,content):
     return len(nodes)
 
 
-def offline_items(db,site,board):
-    return sum(n['kind']=='directory' or n['status']=='empty' or bool(offline_body(db,site,board,n)) or bool(n.get('offline_versions')) for n in entries(db,site,board))
+def offline_items(db,site,board,*,nodes=None):
+    return sum(n['kind']=='directory' or n['status']=='empty' or bool(offline_body(db,site,board,n)) or bool(n.get('offline_versions')) for n in (entries(db,site,board) if nodes is None else nodes))
 
 
 def read_started(db,site,board,node):
@@ -140,6 +202,7 @@ def reconcile_read_evidence(db,site,board):
 
 
 def schema(db):
+    db.execute('CREATE TABLE IF NOT EXISTS digest_list_titles(site TEXT,board TEXT,path TEXT,fingerprint TEXT,data TEXT,PRIMARY KEY(site,board,path,fingerprint))')
     db.execute('CREATE TABLE IF NOT EXISTS digest_offline_links(site TEXT,board TEXT,path TEXT,fingerprint TEXT,body_fingerprint TEXT,PRIMARY KEY(site,board,path,fingerprint,body_fingerprint))')
     db.execute('CREATE TABLE IF NOT EXISTS digest_recovered_entries(site TEXT,board TEXT,path TEXT,fingerprint TEXT,PRIMARY KEY(site,board,path,fingerprint))')
     db.execute('CREATE TABLE IF NOT EXISTS digest_title_clips(site TEXT,board TEXT,path TEXT,fingerprint TEXT,PRIMARY KEY(site,board,path,fingerprint))')
@@ -459,7 +522,10 @@ def refresh_offline(db,folder,site,board,*,force=False,confirmations=(),progress
     """Apply confirmed metadata and render through the same offline pipeline."""
     import archive
     schema(db)
+    repaired_system=repair_ccns_system_empty(db,site,board)
     restoration=restore_retained(db,site,board)
+    restoration['repaired_system_empty']=repaired_system
+    restoration['confirmed_restrictions']=apply_confirmed_restrictions(db,site,board,folder)
     reconcile_read_evidence(db,site,board)
     pending=pending_confirmations(db,site,board,folder)
     current={n['path']:n for n in entries(db,site,board)}
@@ -523,6 +589,15 @@ def render_digest_browser(db,site,board):
     for n in nodes:
         if n['kind']=='directory':children.setdefault(n['path'],[])
     titles={n['path']:n['title'] for n in nodes if n['kind']=='directory'}
+    paints={}
+    if site=='CCNS' and db.execute("SELECT 1 FROM sqlite_master WHERE name='digest_list_titles'").fetchone():
+        from ansi_style import render_run
+        for path,fp,data in db.execute('SELECT path,fingerprint,data FROM digest_list_titles WHERE site=? AND board=?',(site,board)):
+            try:
+                data=json.loads(data);runs=data['runs']
+                if data.get('unselected_verified') and ''.join(value for value,style in runs)==data['title']:
+                    paints[(path,fp,data['title'])]=''.join(render_run(value,style) for value,style in runs)
+            except (ValueError,KeyError,TypeError):continue
     pages=[]
     for parent,items in children.items():
         path_width=max(9,max((len(n['path']+n['marker']) for n in items),default=1)+3)
@@ -531,19 +606,62 @@ def render_digest_browser(db,site,board):
             marker='◆' if n['kind']=='directory' else '◎' if n['kind']=='index' else '◇'
             available=n['kind']=='directory' or bool(offline_body(db,site,board,n)) or bool(n.get('offline_versions'))
             state,symbol=completion_state(n,nodes)
-            label='<span class="digest-number"><span class="digest-completion '+state+'" title="'+('已完成' if n['complete'] else '尚未完成')+'">'+symbol+'</span><span class="digest-path">'+escape(n['path']+n['marker'])+'</span></span><span class="digest-mark">'+marker+'</span><span class="digest-title-cell">'+escape(n.get('display_title') or n['title'])+(' <small>〔離線版本，目錄待核對〕</small>' if n.get('offline_versions') else ' <small>〔離線恢復，目錄待核對〕</small>' if n.get('recovered_locally') else ' <small>〔僅標題，無正文〕</small>' if n['status']=='empty' else ' <small>〔未備份〕</small>' if not available else '')+'</span><span class="digest-editor">'+escape(n.get('display_editor',n['editor']))+'</span><span class="digest-date">'+escape(n['source_date'])+'</span>'
+            title=n.get('display_title') or n['title']
+            title_html=paints.get((n['path'],n['fingerprint'],title),escape(title))
+            note='〔離線版本，目錄待核對〕' if n.get('offline_versions') else '〔離線恢復，目錄待核對〕' if n.get('recovered_locally') else '〔僅標題，無正文〕' if n['status']=='empty' else '〔未備份〕' if not available else ''
+            label='<span class="digest-number"><span class="digest-completion '+state+'" title="'+('已完成' if n['complete'] else '尚未完成')+'">'+symbol+'</span><span class="digest-path">'+escape(n['path']+n['marker'])+'</span></span><span class="digest-mark">'+marker+'</span><span class="digest-title-cell">'+title_html+(' <small class="digest-status-note">'+note+'</small>' if note else '')+'</span><span class="digest-editor">'+escape(n.get('display_editor',n['editor']))+'</span><span class="digest-date">'+escape(n['source_date'])+'</span>'
             attrs=' data-digest-path="'+escape(n['path'],quote=True)+'" title="'+escape(n['path']+' '+(n.get('display_title') or n['title']),quote=True)+'"'
             if n['kind']=='directory':item='<button class="digest-entry" type="button"'+attrs+' data-digest-folder="'+escape(n['path'],quote=True)+'">'+label+'</button>'
             elif available:item='<a class="digest-entry"'+attrs+' href="digest/'+offline_name(site,board,n)+'">'+label+'</a>'
             else:item='<span class="digest-entry unavailable" tabindex="0"'+attrs+'>'+label+'</span>'
             rows.append('<li>'+item+'</li>')
-        toolbar='<div class="digest-columns"><span>編號</span><span></span><div class="digest-column-title"><span>標題</span><nav class="digest-pagination"><button type="button" data-digest-turn="-1">‹ 上頁</button><span class="digest-page-label" hidden></span><button type="button" data-digest-turn="1">下頁 ›</button></nav></div><span>編選</span><span>日期</span></div>'
-        pages.append('<div class="digest-folder-page" style="--digest-path-width:'+str(path_width)+'ch" data-digest-parent="'+escape(parent,quote=True)+'" data-digest-title="'+escape(parent+' '+titles.get(parent,''),quote=True)+'"'+(' hidden' if parent else '')+'>'+toolbar+('<p>尚未備份此目錄下的內容，或此目錄沒有項目。</p>' if not items else '')+'<ul>'+''.join(rows)+'</ul></div>')
+        toolbar='<div class="digest-columns"><span>編號</span><span></span><div class="digest-column-title"><span>標題</span>'+('<button type="button" data-digest-fields-toggle aria-pressed="false">編選／日期（f）</button>' if site=='CCNS' else '')+'<nav class="digest-pagination"><button type="button" data-digest-turn="-1">‹ 上頁</button><span class="digest-page-label" hidden></span><button type="button" data-digest-turn="1">下頁 ›</button></nav></div><span class="digest-editor">編選</span><span class="digest-date">日期</span></div>'
+        pages.append('<div class="digest-folder-page" style="--digest-path-width:'+str(path_width)+'ch" data-digest-parent="'+escape(parent,quote=True)+'" data-digest-heading="'+escape(short_heading(parent,titles.get(parent,'')),quote=True)+'" data-digest-title="'+escape(parent+' '+titles.get(parent,''),quote=True)+'"'+(' hidden' if parent else '')+'>'+toolbar+('<p>尚未備份此目錄下的內容，或此目錄沒有項目。</p>' if not items else '')+'<ul>'+''.join(rows)+'</ul></div>')
+    if site=='CCNS':
+        from ansi_style import ANSI_STYLE
+        return '<style>'+ANSI_STYLE+CCNS_LIST_STYLE+'</style>'+''.join(pages)
     return ''.join(pages)
 
 
+def short_heading(path,title):
+    text=re.sub(r'\s+',' ',title).strip()
+    text=re.sub(r'^[^A-Za-z0-9\u3400-\u9fff]+','',text).rstrip(' =／/.')
+    text=text or '資料夾'
+    return (path+' ' if path else '')+text[:16]+('…' if len(text)>16 else '')
+
+
+CCNS_LIST_STYLE='''
+.digest-ccns { font:20px/22px "MingLiU","細明體",monospace; }
+.digest-ccns .digest-folder-page { overflow:visible; }
+.digest-ccns .digest-entry,.digest-ccns .digest-columns { grid-template-columns:var(--digest-path-width,11ch) 2.3ch 46ch 13ch 8ch; min-width:max-content; }
+.digest-ccns .digest-entry { height:22px; min-height:22px; grid-auto-rows:22px; font:20px/22px "MingLiU","細明體",monospace; font-variant-ligatures:none; letter-spacing:0; }
+.digest-ccns .digest-entry .digest-mark { font:inherit; line-height:22px; }
+.digest-ccns .digest-title-cell { white-space:pre; text-overflow:clip; color:#999; }
+.digest-ccns .digest-title-cell .ansi-run,.digest-ccns .digest-title-cell .block-cell { height:22px; line-height:22px; }
+.digest-ccns .digest-entry>.digest-editor,.digest-ccns .digest-entry>.digest-date { display:block; }
+.digest-ccns[data-digest-fields="0"] .digest-entry,.digest-ccns[data-digest-fields="0"] .digest-columns { grid-template-columns:var(--digest-path-width,11ch) 2.3ch 69ch; }
+.digest-ccns[data-digest-fields="0"] .digest-editor,.digest-ccns[data-digest-fields="0"] .digest-date,.digest-ccns[data-digest-fields="0"] .digest-status-note { display:none; }
+'''
+
+
+DIGEST_FIELDS_KEYS=r'''
+function installDigestFields(browser,key,changed=()=>{}){
+ if(!browser?.classList.contains('digest-ccns'))return null;
+ const pages=Array.from(browser.querySelectorAll('[data-digest-parent]'));
+ for(const page of pages){let full=page.dataset.digestParent!=='';try{const saved=sessionStorage.getItem(key+':fields:'+page.dataset.digestParent);if(saved!==null)full=saved==='1';}catch{}page.dataset.digestFields=full?'1':'0';}
+ function paint(){const page=pages.find(p=>!p.hidden);if(!page)return;browser.dataset.digestFields=page.dataset.digestFields;for(const b of browser.querySelectorAll('[data-digest-fields-toggle]'))b.setAttribute('aria-pressed',String(browser.dataset.digestFields==='1'));}
+ function toggle(){const page=pages.find(p=>!p.hidden);if(!page)return;page.dataset.digestFields=page.dataset.digestFields==='1'?'0':'1';paint();try{sessionStorage.setItem(key+':fields:'+page.dataset.digestParent,page.dataset.digestFields);}catch{}changed();}
+ for(const b of browser.querySelectorAll('[data-digest-fields-toggle]'))b.addEventListener('click',e=>{e.preventDefault();toggle();});
+ toggle.sync=paint;paint();return toggle;
+}
+'''
+
+
+def browser_class(site):return 'digest-browser'+(' digest-ccns' if site=='CCNS' else '')
+
+
 def digest_panels(db,site,board):
-    normal='<div id="'+anchor(site,board)+'" class="digest-view digest-browser" data-archive-view="digest" hidden aria-label="精華區">'+render_digest_browser(db,site,board)+'</div>'
+    normal='<div id="'+anchor(site,board)+'" class="digest-view '+browser_class(site)+'" data-digest-fields="0" data-archive-view="digest" hidden aria-label="精華區">'+render_digest_browser(db,site,board)+'</div>'
     review='<div class="digest-view digest-download-view" data-archive-view="digest-download" hidden aria-label="精華區下載檢視">'+render_digest(db,site,board)+'</div>'
     return normal+review
 

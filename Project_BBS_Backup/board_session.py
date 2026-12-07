@@ -36,10 +36,13 @@ def article_footer(screen):
     if page<1 or total is not None and (total<page or total<1) or not 0<=percent<=100:return None
     extent=re.search(r'目前顯示.*?第\s*(\d+)\s*~\s*(\d+)\s*行',footer)
     personal='此頁內容會依閱讀者不同' in footer and '原文未必有您的資料' in footer
-    if not extent and not personal:return None
+    movement=bool(re.search(r'▲此頁內容含移位碼[,，]可能會顯示偽造的系統訊息\s*\(←\)離開\s*$',footer))
+    if not extent and not personal and not movement:return None
     first,last=map(int,extent.groups()) if extent else (None,None)
     if extent and last<first:return None
-    return dict(footer=footer,page=page,total=total,percent=percent,first=first,last=last,personalized=personal)
+    result=dict(footer=footer,page=page,total=total,percent=percent,first=first,last=last,personalized=personal)
+    if movement:result['movement_warning']=True
+    return result
 
 
 def animation_notice(screen):
@@ -71,18 +74,19 @@ class ArticleTargetUnit(connect_core.TargetUnit):
                 footer = screen.rstrip('\n').rsplit('\n', 1)[-1]
                 extent = re.search(r'^\s*瀏覽.*?第\s*\d+\s*~\s*\d+\s*行', footer)
                 personalized = ('此頁內容會依閱讀者不同' in footer and '原文未必有您的資料' in footer)
+                movement = bool((article_footer(screen) or {}).get('movement_warning'))
                 # Legacy servers need a complete range or an explicit end footer.
                 # A partial "目前顯示: 第 3" is never a complete article response.
                 end_footer = ('目前顯示' not in footer and '(h)說明' in footer
                               and re.search(r'^\s*瀏覽.*?\(\s*100%\s*\)', footer))
-                if not (extent or personalized or end_footer):
+                if not (extent or personalized or movement or end_footer):
                     return False
         if self._current_match >= self._max_match > 0:
             return False
         if super().is_match(screen, cursor):
             return True
         status=article_footer(screen)
-        if not status or not status['personalized']:return False
+        if not status or not (status['personalized'] or status.get('movement_warning')):return False
         accepted=(self.detect_target==screens.Target.PostEnd and status['percent']==100
                   or self.detect_target==screens.Target.InPost)
         if accepted:

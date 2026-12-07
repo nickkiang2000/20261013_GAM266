@@ -36,6 +36,14 @@ class ConnectionClosed(ConnectionError):
     pass
 
 
+class CCNSWaitTimeout(CCNSError):
+    def __init__(self,kind):
+        self.kind=kind
+        super().__init__({'no_response':'等待 CCNS 回應逾時，已停止送鍵',
+            'unrecognized_screen':'已收到 CCNS 回應，但畫面未通過辨識；已停止送鍵',
+            'incomplete_response':'CCNS 畫面回應尚未完整，等待逾時；已停止送鍵'}[kind])
+
+
 class TelnetWire:
     """Bounded incremental IAC parser: terminal type, 80x24 NAWS, binary and SGA."""
     def __init__(self, sock):
@@ -491,14 +499,15 @@ class CCNSSession:
 
     def get_screen_queue(self):return [self.terminal.text]
 
-    def _wait(self, predicate, *, timeout=12, fresh=False):
-        end=time.monotonic()+timeout;last=None;received=not fresh;raw=bytearray()
+    def _wait(self, predicate, *, timeout=30, fresh=False):
+        began=time.monotonic();end=began+timeout;hard_end=began+max(timeout,60)
+        last=None;received=not fresh;raw=bytearray();slow=False;matched=False
         while time.monotonic()<end:
             self.check_stop()
             readable,_,_=select.select([self.wire.socket],[],[],.1)
             if readable:
                 chunk=self.wire.socket.recv(65536)
-                if not chunk:raise ConnectionClosed('CCNS transport closed')
+                if not chunk:self.last_raw=bytes(raw);raise ConnectionClosed('CCNS transport closed')
                 cooked=self.wire.feed(chunk)
                 if cooked:
                     if len(raw)+len(cooked)>2_000_000:raise CCNSError('單一畫面回應過長')
@@ -509,19 +518,27 @@ class CCNSSession:
                         self.event('ccns_terminal_error',view=self.view,error='encoding_or_control')
                         raise CCNSError('終端文字編碼或控制碼無法解析') from exc
                     received=True;last=time.monotonic()
+                    end=min(hard_end,max(end,last+15))
                 while self.terminal.replies:self.wire.write(self.terminal.replies.pop(0))
-            if received and self.terminal.ready and predicate(self.terminal.text) and (last is None or time.monotonic()-last>=.35):
+            matched=bool(received and self.terminal.ready and predicate(self.terminal.text))
+            if matched and (last is None or time.monotonic()-last>=.35):
+                if slow:self.event('ccns_wait_recovered',seconds=round(time.monotonic()-began,1),received_bytes=len(raw))
                 self.last_raw=bytes(raw);return self.terminal.text
+            if not slow and time.monotonic()-began>=12:
+                slow=True;self.event('ccns_wait_slow',seconds=round(time.monotonic()-began,1),received_bytes=len(raw))
+        self.last_raw=bytes(raw)
+        kind='no_response' if not raw else 'unrecognized_screen' if self.terminal.ready and not matched else 'incomplete_response'
         self.event('ccns_wait_timeout', view=self.view,
+                   response_kind=kind,received_bytes=len(raw),seconds=round(time.monotonic()-began,1),
                    article_extent=page_extent(self.terminal.text),
                    has_continue='請按任意鍵' in self.terminal.text,
                    main_menu=is_main(self.terminal.text),
                    board_list=bool(self.board and is_list(self.terminal.text,self.board)),
                    unknown_controls=self.terminal.unknown,
                    decoder_ready=self.terminal.ready)
-        raise CCNSError('等待 CCNS 畫面逾時，已停止送鍵')
+        raise CCNSWaitTimeout(kind)
 
-    def _command(self, keys, predicate, *, timeout=12):
+    def _command(self, keys, predicate, *, timeout=30):
         self.check_stop()
         remaining=.2-(time.monotonic()-self.last_send)
         if remaining>0:time.sleep(remaining)
@@ -533,7 +550,7 @@ class CCNSSession:
         # Credentials go only to the server; neither screens nor raw login data
         # are written to the article diagnostics or the job log.
         if any(c in user+password for c in '\r\n\x1b\x00'):raise CCNSError('帳密含控制字元')
-        sock=self.connector((HOST,PORT),timeout=12);sock.settimeout(1)
+        sock=self.connector((HOST,PORT),timeout=30);sock.settimeout(1)
         self.wire=TelnetWire(sock)
         def prompt(text):
             return bool(re.search(r'(?:請輸入|輸入您的|您的|使用者).*?(?:代號|帳號)|(?:login|username|user id)\s*[:：]',text,re.I))

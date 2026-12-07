@@ -8,19 +8,21 @@ from urllib.parse import quote,unquote,urlsplit
 import digest_archive as store
 
 PORTAL_MARKER='<!-- bbs-library-portal-v1 -->'
-PACKAGE_KEYS=r"""
+PACKAGE_KEYS=store.DIGEST_FIELDS_KEYS+r"""
+const toggleFields=installDigestFields(document.querySelector('.digest-browser'),storageKey);
 const pages=Array.from(document.querySelectorAll('[data-digest-parent]'));
 let position={folder:'',path:'',page:0};
 try{Object.assign(position,JSON.parse(sessionStorage.getItem(storageKey)||'{}'));}catch{}
 if(!pages.some(p=>p.dataset.digestParent===position.folder))position={folder:'',path:'',page:0};
 function render(focus=true){
  for(const p of pages)p.hidden=p.dataset.digestParent!==position.folder;
+ toggleFields?.sync();
  const active=pages.find(p=>!p.hidden);if(!active)return;
  const items=Array.from(active.querySelectorAll('.digest-entry'));
  let index=items.findIndex(e=>e.dataset.digestPath===position.path);if(index<0)index=0;
  position.page=Math.floor(index/20);items.forEach((e,i)=>e.closest('li').hidden=Math.floor(i/20)!==position.page);
  if(items[index]){position.path=items[index].dataset.digestPath;if(focus)items[index].focus();}
- document.getElementById('package-location').textContent=position.folder||packageTitle;
+ const location=document.getElementById('package-location');location.textContent=position.folder?active.dataset.digestHeading:'';location.title=active.dataset.digestTitle;
  try{sessionStorage.setItem(storageKey,JSON.stringify(position));}catch{}
 }
 function openFolder(folder){position={folder,path:'',page:0};render();}
@@ -31,6 +33,8 @@ for(const page of pages){
 }
 document.onkeydown=e=>{
  if(e.target.matches('input,textarea')||document.getElementById('search-dialog')?.open)return;
+ if(e.altKey||e.ctrlKey||e.metaKey)return;
+ if(e.key.toLowerCase()==='f'&&toggleFields){e.preventDefault();toggleFields();return;}
  if(e.key==='?'||e.key==='/'){e.preventDefault();bbsArticleSearch(e.key==='?'?'all':'title');return;}
  const page=pages.find(p=>!p.hidden);const items=Array.from(page?.querySelectorAll('.digest-entry')||[]);let i=items.findIndex(x=>x.dataset.digestPath===position.path);
  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();i=Math.max(0,Math.min(items.length-1,i+(e.key==='ArrowDown'?1:-1)));if(items[i]){position.path=items[i].dataset.digestPath;render();}}
@@ -40,7 +44,7 @@ document.onkeydown=e=>{
 """
 
 def export_package(folder,site,board,path,output,*,check_stop=None):
-    from archive import page,SEARCH_DIALOG
+    from archive import page,SEARCH_DIALOG,INDEX_STYLE
     folder=Path(folder).resolve();output=Path(output).resolve()
     if output.is_relative_to(folder) or output.suffix.lower()!='.zip':raise ValueError('ZIP 必須輸出至來源時光庫以外的新檔案')
     parsed=store.parse_paths(path)
@@ -63,6 +67,9 @@ def export_package(folder,site,board,path,output,*,check_stop=None):
             if n.get('display_title_truncated'):
                 model.execute('INSERT OR IGNORE INTO digest_title_clips VALUES(?,?,?,?)',(site,board,n['path'],n['fingerprint']))
             if n.get('recovered_locally'):model.execute('INSERT OR IGNORE INTO digest_recovered_entries VALUES(?,?,?,?)',(site,board,n['path'],n['fingerprint']))
+            if source.execute("SELECT 1 FROM sqlite_master WHERE name='digest_list_titles'").fetchone():
+                paint=source.execute('SELECT site,board,path,fingerprint,data FROM digest_list_titles WHERE site=? AND board=? AND path=? AND fingerprint=?',(site,board,n['path'],n['fingerprint'])).fetchone()
+                if paint:model.execute('INSERT INTO digest_list_titles VALUES(?,?,?,?,?)',paint)
             for fp,version in store.offline_versions(source,site,board,n):
                 model.execute('INSERT OR IGNORE INTO digest_bodies VALUES(?,?,?,?,?)',(site,board,n['path'],fp,json.dumps(version,ensure_ascii=False)))
                 model.execute('INSERT OR IGNORE INTO digest_offline_links VALUES(?,?,?,?,?)',(site,board,n['path'],n['fingerprint'],fp))
@@ -85,7 +92,8 @@ def export_package(folder,site,board,path,output,*,check_stop=None):
             title=site+' / '+board+' / '+path+' '+root['title']
             script='const storageKey='+json.dumps(position_key)+';const packageTitle='+json.dumps(title).replace('<','\\u003c')+';const parents='+json.dumps(parents)+';'+PACKAGE_KEYS
             script+='const digestCurrentTitle="";const digestSearchSource="package-search.js";'+store.DIGEST_SEARCH_KEYS.replace('本看板已保存的精華區正文','本包已保存的精華區正文')
-            content='<header><h1>'+escape(title)+'</h1><p id="package-location"></p><button type="button" onclick="bbsArticleSearch(&quot;all&quot;)">搜尋本包</button><p>↑↓選取 · Enter／→開啟 · ←／Esc上一層</p></header><div class="digest-browser" id="'+store.anchor(site,board)+'">'+store.render_digest_browser(model,site,board)+'</div>'
+            package_style='body{margin:0;padding:0;max-width:none;background:#000}.package-top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;box-sizing:border-box;height:40px;background:#0c0a66;padding:0 8px;font:13px/1.3 system-ui}.package-top h1{flex:1;min-width:0;font:inherit;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.package-top p{min-width:0;max-width:30%;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.package-top button{font:12px/1.3 system-ui}'
+            content='<style>'+INDEX_STYLE+package_style+'</style><header class="package-top"><h1 title="'+escape(title,quote=True)+'">'+escape(site+' / '+board+' / '+store.short_heading(path,root['title']))+'</h1><p id="package-location"></p><button type="button" onclick="bbsArticleSearch(&quot;all&quot;)">搜尋本包</button></header><div class="'+store.browser_class(site)+'" data-digest-fields="0" id="'+store.anchor(site,board)+'">'+store.render_digest_browser(model,site,board)+'</div>'
             (target/'index.html').write_text(page(title,content+SEARCH_DIALOG,script),encoding='utf-8')
             (target/'ReadMe.html').write_text('<meta charset="utf-8"><h1>精華區離線閱讀包</h1><p>開啟 index.html。保留原始數字路徑；未下載與受限項目仍有標示。</p>',encoding='utf-8')
             manifest=dict(format='bbs-digest-package-v1',site=site,board=board,root_path=path,title=root['title'],created=datetime.now().astimezone().isoformat(),saved_articles=count,root_status=root['status'],complete=root['complete'],items=[{k:n[k] for k in ('path','parent','kind','title','fingerprint','status')} for n in scoped])

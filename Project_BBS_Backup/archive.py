@@ -14,7 +14,7 @@ from issue_records import report as issue_report
 import issue_records
 import board_metadata
 from screen_backup import entrance_html
-from digest_archive import render_digest,export_digest,digest_panels,anchor as digest_anchor
+from digest_archive import render_digest,export_digest,digest_panels,anchor as digest_anchor,DIGEST_FIELDS_KEYS
 from article_metadata import list_cells, posting_date
 from pathlib import Path
 
@@ -49,7 +49,7 @@ OFFLINE_README = Path(__file__).with_name('archive-guide.template.html')
 OFFLINE_SEARCH = Path(__file__).with_name('offline_search.js')
 URL_PATTERN = re.compile(r"""https?://[^\s<>"'\x00-\x1f，。！？；：、（）【】《》「」『』]+""", re.I)
 
-INDEX_KEYS = r'''
+INDEX_KEYS = DIGEST_FIELDS_KEYS + r'''
 const boards = Array.from(document.querySelectorAll('.board'), section => ({
     section,
     views: Array.from(section.querySelectorAll('[data-archive-view]')),
@@ -80,7 +80,7 @@ function showArchiveView(board, name) {
     if (!availableViews(board).some(view => view.dataset.archiveView === name)) name = name==='digest-download'?'digest':'list';
     const leavingEntry = board.section.contains(document.activeElement) && name !== 'list';
     board.view = name;
-    if(name!=='digest')document.getElementById('board-title').textContent=board.title;
+    if(name!=='digest'){document.getElementById('board-title').textContent=board.title;document.getElementById('board-title').title=board.title;}
     for (const panel of board.views) panel.hidden = panel.dataset.archiveView !== name;
     viewSwitch.textContent = viewNames[name] + ' ▸';
     const visibleViews=availableViews(board);
@@ -244,21 +244,28 @@ for(const board of boards){
         if(!item||!item.getClientRects().length)return;
         updateIndexHeadHeight();
         const head=document.querySelector('.index-top').getBoundingClientRect(),columns=page.querySelector('.digest-columns').getBoundingClientRect();
-        const top=Math.max(head.bottom,columns.bottom),bottom=Math.min(innerHeight,window.visualViewport?.height||innerHeight);
+        const panel=browser.getBoundingClientRect();
+        const top=Math.max(head.bottom,columns.bottom,panel.top),bottom=Math.min(innerHeight,window.visualViewport?.height||innerHeight,panel.bottom);
         const row=item.getBoundingClientRect();
         if(bottom<=top)return;
-        if(row.top<top-.5)window.scrollBy(0,row.top-top);
-        else if(row.bottom>bottom-.5)window.scrollBy(0,row.bottom-bottom);
+        if(row.top<top-.5)browser.scrollTop+=row.top-top;
+        else if(row.bottom>bottom-.5)browser.scrollTop+=row.bottom-bottom;
     }
     function scheduleVisibility(){cancelAnimationFrame(visibilityFrame);visibilityFrame=requestAnimationFrame(ensureCurrentVisible);}
     board.digestEnsureVisible=ensureCurrentVisible;
+    const toggleFields=installDigestFields(browser,key,scheduleVisibility);
     function focusCurrent(){
         const list=items();const item=list.find(e=>e.dataset.digestPath===position.path)||list[position.page*20]||list[0];
         if(item){position.path=item.dataset.digestPath;position.page=Math.floor(list.indexOf(item)/20);paint();item.focus({preventScroll:true});persist();}
     }
     function paint(){
         const page=pages.find(p=>!p.hidden);if(!page)return;
-        if(board.view==='digest')document.getElementById('board-title').textContent=position.folder?page.dataset.digestTitle:board.title;
+        toggleFields?.sync();
+        if(board.view==='digest'){
+            const title=document.getElementById('board-title');
+            title.textContent=position.folder?page.dataset.digestHeading:board.title;
+            title.title=position.folder?page.dataset.digestTitle:board.title;
+        }
         const list=items(),total=Math.max(1,Math.ceil(list.length/20));position.page=Math.max(0,Math.min(total-1,position.page));
         list.forEach((item,i)=>{item.closest('li').hidden=Math.floor(i/20)!==position.page;item.classList.toggle('selected',item.dataset.digestPath===position.path);});
         page.querySelector('.digest-page-label').textContent=`第 ${position.page+1}／${total} 頁 · 最多 20 項`;
@@ -269,7 +276,7 @@ for(const board of boards){
     function folder(path,focus=false,selected=''){
         if(!pages.some(p=>p.dataset.digestParent===path))path='';
         for(const p of pages)p.hidden=p.dataset.digestParent!==path;
-        if(position.folder!==path){position.page=0;position.path=selected;}
+        if(position.folder!==path){position.page=0;position.path=selected;browser.scrollTop=0;browser.scrollLeft=0;}
         position.folder=path;browser.dataset.folder=path;paint();persist();if(focus)focusCurrent();
     }
     board.digestRestore=()=>{paint();focusCurrent();};
@@ -281,6 +288,7 @@ for(const board of boards){
     });
     board.digestHandle=e=>{
         if(e.altKey||e.ctrlKey||e.metaKey)return;
+        if(e.key.toLowerCase()==='f'&&toggleFields){e.preventDefault();toggleFields();return;}
         const list=items();let i=list.findIndex(x=>x.dataset.digestPath===position.path);if(i<0)i=0;
         if(e.key==='ArrowDown'||e.key==='ArrowUp'){
             e.preventDefault();i=Math.max(0,Math.min(list.length-1,i+(e.key==='ArrowDown'?1:-1)));position.path=list[i]?.dataset.digestPath||'';focusCurrent();
@@ -652,12 +660,12 @@ body:has(.index-top) { margin: 0; padding: 0 0 var(--index-bottom-safe); backgro
     --entry-columns: 42ch minmax(0,1fr);
     font: 14px/1.25 Consolas, 'Microsoft JhengHei', monospace; }
 html:has(.index-top) { background: #000; }
-.index-top { display: flex; justify-content: space-between;
+.index-top { display: grid; grid-template-columns:auto minmax(0,1fr) auto;
     position: sticky; top: 0; z-index: 20; height: var(--index-head-height); align-items: center;
-    padding: 4px 8px; background: #0c0a66; white-space: normal; height:auto; min-height:40px; flex-wrap:wrap; gap:8px; box-sizing: border-box; }
+    padding: 4px 8px; background: #0c0a66; white-space: nowrap; height:40px; min-height:40px; gap:8px; box-sizing: border-box; }
 .index-brand, .index-actions { min-width: 0; }
-.index-brand { display: flex; gap: 8px; align-items: center; flex: 0 1 auto; flex-wrap:wrap; font: 13px/1.5 system-ui; }
-.index-brand-label { flex:0 0 auto; overflow:visible; white-space:normal; overflow-wrap:anywhere; }
+.index-brand { display: flex; gap: 8px; align-items: center; min-width:0; flex-wrap:nowrap; font: 13px/1.5 system-ui; }
+.index-brand-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #view-switch { flex: 0 0 auto; font: 12px/1.5 system-ui; padding: 3px 7px; border: 1px solid #7777b8; border-radius: 3px; background: #24216b; color: #fff; cursor: pointer; }
 #view-switch:focus-visible:focus-visible { outline: 2px solid #ff6; outline-offset: 2px; }
 [data-archive-view][hidden] { display: none !important; }
@@ -681,12 +689,12 @@ summary.digest-tree-row::before { content:'▶'; }
 details[open]>summary.digest-tree-row::before { content:'▼'; }
 summary.digest-tree-row::-webkit-details-marker { display:none; }
 .digest-tree-row>span { min-width:0; overflow-wrap:anywhere; }
-.digest-browser { padding:0; scroll-margin-top:calc(var(--index-head-height) + 30px); }
+.digest-browser { padding:0; max-height:calc(100dvh - var(--index-head-height,40px)); overflow:auto; overscroll-behavior:contain; scroll-margin-top:var(--index-head-height,40px); }
 .digest-browser ul { padding:0; margin:0; list-style:none; }
 .digest-browser li { margin:0; }
 .digest-folder-page { overflow:visible; }
 .digest-entry { display:grid; width:100%; border:0; border-radius:0; padding:0 10px; min-height:var(--digest-row-height,22px); line-height:var(--digest-row-height,22px); color:#b5ddff; background:transparent; font:inherit; text-align:left; text-decoration:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.digest-entry { scroll-margin-top:calc(var(--index-head-height) + 30px); }
+.digest-entry { scroll-margin-top:30px; }
 .digest-entry.selected, .digest-entry:focus { background:#232541; outline:1px solid #ffff88; }
 .digest-entry.unavailable { color:#9da9bb; }
 .review-toggle { font:12px/1.5 system-ui; white-space:nowrap; margin-right:14px; }
@@ -695,7 +703,7 @@ summary.digest-tree-row::-webkit-details-marker { display:none; }
 .digest-path { display:inline-block; min-width:9ch; }
 .digest-pagination { margin:0; align-items:center; gap:4px; }
 .digest-columns, .digest-entry { box-sizing:border-box; display:grid; grid-template-columns:var(--digest-path-width,11ch) 2.3ch minmax(0,1fr) 12ch 10ch; gap:8px; align-items:center; }
-.digest-columns { position:sticky; top:var(--index-head-height); height:30px; background:#b5b5b5; color:#000; padding:0 10px; }
+.digest-columns { position:sticky; top:0; z-index:2; height:30px; white-space:nowrap; background:#b5b5b5; color:#000; padding:0 10px; }
 .digest-column-title { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .digest-column-title button { font:12px/1.3 system-ui; padding:2px 5px; }
 .digest-entry>span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
@@ -707,8 +715,8 @@ summary.digest-tree-row::-webkit-details-marker { display:none; }
 @media(max-width:650px){.digest-columns,.digest-entry{grid-template-columns:var(--digest-path-width,9ch) 2ch minmax(0,1fr);gap:5px}.digest-editor,.digest-date,.digest-columns>span:nth-last-child(-n+2){display:none}}
 .digest-view h2 { color: #ffff00; font-size: 18px; }
 .index-actions { text-align: right; font: 11px/1.5 system-ui; }
-#board-title { position: static; flex:1; min-width:0; transform:none; color: #ffff00;
-    text-align: center; font: 17px/1.3 'MingLiU',serif; max-width: 32%;
+#board-title { position: static; min-width:0; transform:none; color: #ffff00;
+    text-align: center; font: 17px/1.3 'MingLiU',serif; white-space:nowrap; max-width:100%;
     overflow: hidden; text-overflow: ellipsis; }
 #number-jump { position: absolute; top: 100%; left: 8px; background: #0c0a66; z-index: 22; }
 #number-jump:empty { display: none; }

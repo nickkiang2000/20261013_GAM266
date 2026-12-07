@@ -25,7 +25,7 @@ from local_state import LOG_DIRECTORY, private_directory, JobLog, load_preferenc
 from manual_archive import check_ansi_target, prepare_ansi_article, store_ansi_article
 
 ROOT = Path(__file__).resolve().parent
-APP_VERSION = 'v3.1.14'
+APP_VERSION = 'v3.2.0'
 LOCAL_PORT = 18761
 TOKEN = secrets.token_urlsafe(32)
 REPAIR_KEY = secrets.token_bytes(32)
@@ -629,6 +629,7 @@ def export_existing(folder, content_kind="articles", site=None, board=None, *, c
             recovery=STATE.get('offline_restoration',{})
             STATE['message']+=' 恢復正文入口 '+str(recovery.get('restored_articles',0))+' 項、階層 '+str(recovery.get('restored_directories',0))+' 項；舊版本連結 '+str(recovery.get('linked_versions',0))+' 份。'
             STATE['message']+=' 已修復目錄狀態 '+str(len(recovery.get('finalized_directories') or []))+' 個。'
+            if recovery.get('confirmed_restrictions'):STATE['message']+=' 已套用使用者確認的無權限項目 '+str(len(recovery['confirmed_restrictions']))+' 項。'
             job.event('offline_restoration',**recovery)
         result = 'done'
         job.event('finish', exported=count, html_written=STATE['html_written'], content_kind=content_kind, digest_offline_items=STATE.get('digest_offline_items') if content_kind=='digest' else None)

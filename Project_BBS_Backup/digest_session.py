@@ -473,12 +473,18 @@ class DigestSession:
                 return re.sub(r'\s+','',text)
             if title(parent_title)!=title(self.screen.splitlines()[0]):
                 raise BoardNavigationError('未返回預期父目錄')
-    def read_scrolling(self,node,pass_no=1):
+    def seek_reader_start(self):
+        self.send(HOME+command.refresh,reader)
+
+    def confirm_reader_end(self):
+        self.send(END+command.refresh,reader)
+
+    def read_scrolling(self,node,pass_no=1,*,resume=None):
         """Same article, small scroll steps using the proven board overlap engine."""
         self.last_read_method='screen_overlap'
         from scroll_capture import ScrollCapture,visible_row,overlap_candidates,painted_key,padding
-        capture=ScrollCapture();evidence=[];budget=0;started=time.monotonic();personal=False;small_steps=0
-        self.send(HOME+command.refresh,reader)
+        capture=ScrollCapture();evidence=[];budget=0;personal=False;small_steps=0
+        if resume is None:self.seek_reader_start()
         def viewport():
             rows=self.screen.splitlines();status=article_footer(self.screen)
             if not status:raise ValueError('逐行讀取失去文章頁尾')
@@ -490,11 +496,16 @@ class DigestSession:
             status,painted=viewport()
             return status,[visible_row((str(row),row.color_runs)) for row in painted]
         initial,_=viewport()
-        if initial['page']!=1 or initial['first'] not in (None,0,1):raise ValueError('無法確認文章起點')
+        if resume is None and (initial['page']!=1 or initial['first'] not in (None,0,1)):raise ValueError('無法確認文章起點')
+        if resume is not None:
+            capture=resume
+        furthest=len(capture.rows)
+        last_progress=time.monotonic()
         try:
             for step in range(20000):
                 self.stop()
-                if time.monotonic()-started>1800:raise DigestReadLimit('文章讀取超過時間上限；保留待查，不再整篇重讀')
+                if time.monotonic()-last_progress>300:
+                    raise DigestReadLimit('文章連續五分鐘沒有新增可核對的內容，已保留待查')
                 status,painted=viewport();personal|=status['personalized'];capture.dynamic_clock=personal
                 first,last=status['first'],status['last']
                 if first==0:
@@ -541,6 +552,9 @@ class DigestSession:
                                 break
                     if capture.error:raise ValueError('逐行換行／配色接合失敗：'+capture.error)
                     at_end=status['percent']==100
+                if len(capture.rows)>furthest:
+                    furthest=len(capture.rows)
+                    last_progress=time.monotonic()
                 if at_end:
                     result=capture.result
                     if result is None:raise ValueError('文末行數或換行接續尚未核對')
@@ -553,7 +567,7 @@ class DigestSession:
                     def covered(rows):
                         observed=keys(trimmed(rows));known=keys(trimmed(capture.rows))
                         return bool(observed) and len(observed)<=len(known) and known[-len(observed):]==observed
-                    self.send(END+command.refresh,reader)
+                    self.confirm_reader_end()
                     endpoint=snapshot()
                     observations=[original,endpoint]
                     def record_end(reason):
@@ -561,7 +575,7 @@ class DigestSession:
                             status,rows=view
                             return dict(first=status['first'],last=status['last'],percent=status['percent'],rows=rows)
                         self.event('digest_end_check',path=node['path'],reason=reason,views=[describe(view) for view in observations])
-                    single=step==0 and (first==1 and last is not None and not personal or status['page']==1 and status['total']==1)
+                    single=resume is None and step==0 and (first==1 and last is not None and not personal or status['page']==1 and status['total']==1)
                     if not single:
                         self.send(command.up,reader);earlier=snapshot();observations.append(earlier)
                         numbered_round_trip=(all(numbered_tail_covered(capture,v) for v in (original,endpoint,earlier))
@@ -598,12 +612,12 @@ class DigestSession:
                         ansi_lines={str(i):list(runs) for i,(row,runs) in enumerate(result)},
                         ansi_coverage=dict(total=len(result),matched=len(result)),
                         ansi_diagnostics=dict(reached_end=True,verification='colored_overlap_home_end_round_trip',numbering=capture.diagnostics()),
-                        dynamic_fields=[dict(kind='station_clock',observed_values=sorted(capture.dynamic_observations))] if capture.dynamic_observations else [],
+                        dynamic_fields=([dict(kind='station_clock',observed_values=sorted(capture.dynamic_observations))] if capture.dynamic_observations else [])+[dict(kind=kind,observed_values=sorted(values)) for kind,values in sorted(capture.dynamic_controls.items())],
                         personalized_capture=personal,soft_wrap_lines=capture.wrapped_lines,capture_version=1,digest_path=node['path'])
                 before=self.screen
                 # Large advances are provisional. Walk back until the old and
                 # new view have a unique colored seam; never queue arrow keys.
-                if capture.revision>=3 and not personal and status['percent']<90 and small_steps==0:
+                if capture.revision>=3 and not personal and (status['percent']<90 or resume is not None and status['percent']<99) and small_steps==0:
                     import copy
                     self.send(PAGE_DOWN,reader)
                     for probe_no in range(25):
@@ -654,7 +668,7 @@ class DigestSession:
             self.stop();rows=self.screen.splitlines()
             footer_index=max(i for i,r in enumerate(rows) if r.strip())
             footer=rows[footer_index]
-            if article_footer(self.screen)['personalized']:return self.read_scrolling(node,pass_no)
+            if article_footer(self.screen)['personalized'] or article_footer(self.screen).get('movement_warning'):return self.read_scrolling(node,pass_no)
             self.event('digest_read',path=node['path'],title=node['title'],pass_no=pass_no,footer=footer.strip())
             span=re.search(r'第\s*(\d+)\s*~\s*(\d+)\s*行',footer)
             # PTT's initial top-of-file viewport reports 0~23 for 23 rows.
@@ -749,31 +763,52 @@ class DigestSession:
 
 def collect(session,db,site,board,paths,download,check_stop,event,recheck=False,root_only=False,update_directory=False,excluded_paths=None,cursor=None):
     excluded_paths=excluded_paths or []
-    store.schema(db);store.reconcile_read_evidence(db,site,board);pending=store.pending_confirmations(db,site,board);transport=DigestSession(session,board,check_stop,event)
+    store.schema(db);store.reconcile_read_evidence(db,site,board);pending=store.pending_confirmations(db,site,board)
+    if site=='CCNS':
+        store.repair_ccns_system_empty(db,site,board)
+        from ccns_digest import CCNSDigestSession
+        transport=CCNSDigestSession(session,board,check_stop,event)
+    else:transport=DigestSession(session,board,check_stop,event)
     blocked=[]
     def walk(parent,depth=0):
         if depth>32:raise BoardNavigationError('目錄深度超過限制')
         check_stop();title=transport.screen.splitlines()[0]
         previous_nodes={n['path']:n for n in store.entries(db,site,board)}
         before={path:n['fingerprint'] for path,n in previous_nodes.items()}
+        event('digest_directory_start',path=parent or '根目錄')
         nodes=transport.scan(parent)
-        if parent=='' and update_directory and sum(n['kind']=='index' for n in nodes)!=1:
+        if site!='CCNS' and parent=='' and update_directory and sum(n['kind']=='index' for n in nodes)!=1:
             raise BoardNavigationError('尚未確認唯一正式目錄索引；不以文章名稱猜測入口')
         if cursor:cursor.check_directory(parent,nodes)
         store.save_directory(db,site,board,parent,nodes)
+        if site=='CCNS':transport.save_list_styles(db,site,board,parent,nodes)
+        restrictions=store.confirmed_restrictions(db,site,board)
         folders=[n for n in nodes if n['kind']=='directory']
         changed_folders=sum(before.get(n['path'])!=store.fingerprint(n) for n in folders)
         event('digest_directory',path=parent or '根目錄',count=len(nodes),changed_folders=changed_folders,unchanged_folders=len(folders)-changed_folders)
-        for n in nodes:
+        work_nodes=nodes
+        fast_index=site=='CCNS' and update_directory and not download
+        if fast_index and parent=='' and sum(transport.is_index_candidate(n) for n in nodes)!=1:
+            raise BoardNavigationError('CCNS 首頁未找到唯一可核對的系統索引，未巡訪子目錄；既有資料保留')
+        if site=='CCNS' and update_directory and parent=='':work_nodes=sorted(nodes,key=lambda n:not transport.is_index_candidate(n))
+        for n in work_nodes:
             n['fingerprint']=store.fingerprint(n)
             if any(n['path']==p or n['path'].startswith(p+'-') for p in excluded_paths):continue
             selected=not paths or any(n['path']==p or n['path'].startswith(p+'-') or p.startswith(n['path']+'-') for p in paths)
             # Always preserve the root directory-index article, including scan-only.
-            is_index=parent=='' and n['kind']=='index'
+            is_index=transport.is_index_candidate(n) if site=='CCNS' else parent=='' and n['kind']=='index'
+            if fast_index and not is_index:continue
             if not selected and (not is_index or download and not update_directory):continue
-            if update_directory and n['kind']=='directory' and not download:continue
+            if update_directory and n['kind']=='directory' and not download and site!='CCNS':continue
             if n['kind']!='directory' and not download and not is_index:continue
-            if cursor and cursor.skipped(n):
+            if (not recheck or update_directory) and restrictions.get(n['path'])==n['fingerprint']:
+                store.status(db,site,board,n['path'],'restricted','使用者確認：目前帳號無權限')
+                if n['kind']=='directory':blocked.append(n['path'])
+                event('digest_restricted',path=n['path'],reason='使用者確認：目前帳號無權限',read_performed=False)
+                if cursor:cursor.done(n)
+                continue
+            reopen=previous_nodes.get(n['path'],{}).get('reason')==store.CCNS_RETRY_OPEN
+            if cursor and not reopen and cursor.skipped(n):
                 if n['kind']=='directory':store.reconcile_directory_completion(db,site,board)
                 continue
             cached=store.body(db,site,board,n) if n['kind']!='directory' else None
@@ -781,12 +816,12 @@ def collect(session,db,site,board,paths,download,check_stop,event,recheck=False,
                 store.status(db,site,board,n['path'],'saved');event('digest_reused',path=n['path']);
                 if cursor:cursor.done(n)
                 continue
-            if not recheck and n['kind']=='article' and store.confirmed_empty(db,site,board,n,pending=pending):
+            if not recheck and not is_index and n['kind']=='article' and store.confirmed_empty(db,site,board,n,pending=pending):
                 event('digest_empty',path=n['path'],title=n['title']);
                 if cursor:cursor.done(n)
                 continue
             old=previous_nodes.get(n['path'])
-            if not recheck and n['kind']=='article' and old and old['fingerprint']==n['fingerprint'] and old['status']=='failed' and n['path'] not in paths and not (cursor and cursor.progress.get('active')==n['path']):
+            if not recheck and not is_index and not store.ccns_system_article(site,n) and n['kind']=='article' and old and old['fingerprint']==n['fingerprint'] and old['status']=='failed' and n['path'] not in paths and not (cursor and cursor.progress.get('active')==n['path']):
                 event('digest_deferred',path=n['path'],reason=old['reason'],read_performed=False)
                 if cursor:cursor.done(n)
                 continue
@@ -837,14 +872,24 @@ def collect(session,db,site,board,paths,download,check_stop,event,recheck=False,
             else:
                 try:
                     store.record_read_started(db,site,board,n)
-                    post=transport.read(n,title);store.save_body(db,site,board,n,post)
+                    post=transport.read(n,title);ccns_index=None
+                    if site=='CCNS' and is_index:
+                        from ccns_digest import parse_index as parse_ccns_index
+                        try:
+                            ccns_index=parse_ccns_index(post,nodes)
+                            post['index_source']='ccns_system';post['ccns_system_role']='index'
+                        except ValueError as error:
+                            post['ccns_system_role']='index_candidate_unverified'
+                            event('digest_index_unparsed',path=n['path'],reason=str(error),fallback='preserve_existing_inventory' if fast_index else 'actual_directory_walk')
+                    store.save_body(db,site,board,n,post)
                     source_rows=post['full_content'].splitlines()
                     source_title=next((re.sub(r'^\s*標題\s+','',row).strip() for row in source_rows[:3] if re.match(r'^\s*標題\s+',row)), '')
                     store.confirm_title_clip(db,site,board,n,source_title)
                     event('digest_saved',path=n['path'],title=n['title'])
                     if is_index and update_directory:
-                        count=store.save_index_skeleton(db,site,board,post['full_content'])
-                        event('digest_index_skeleton',path=n['path'],count=count)
+                        if site!='CCNS' or ccns_index is not None:
+                            count=store.save_index_nodes(db,site,board,ccns_index) if site=='CCNS' else store.save_index_skeleton(db,site,board,post['full_content'])
+                            event('digest_index_skeleton',path=n['path'],count=count)
                 except (BoardNavigationError,exceptions.ConnectionClosed,ConnectionError,TimeoutError,ValueError) as exc:
                     reason=str(exc) or type(exc).__name__
                     store.status(db,site,board,n['path'],'failed',reason)
@@ -866,6 +911,7 @@ def collect(session,db,site,board,paths,download,check_stop,event,recheck=False,
         transport.start()
         if root_only:
             nodes=transport.scan('');store.save_directory(db,site,board,'',nodes)
+            if site=='CCNS':transport.save_list_styles(db,site,board,'',nodes)
             event('digest_root_verified',path='根目錄',count=len(nodes),ordinals=[n['ordinal'] for n in nodes])
             return
         walk('')

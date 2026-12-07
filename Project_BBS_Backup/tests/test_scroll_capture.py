@@ -211,3 +211,39 @@ class ReaderSeamsV313Tests(unittest.TestCase):
             fixed=c.confirm_colored_repaint(current,shifted,5,27)
             if disagree:self.assertEqual(fixed,[]);self.assertEqual(c.rows,rows[:26])
             else:self.assertTrue(fixed);self.assertEqual(c.rows[24],current[19])
+
+
+class VisualLayoutV315Tests(unittest.TestCase):
+    @staticmethod
+    def pack(rows):return [CapturedLine(t,r) for t,r in rows]
+    def header(self):return [(' 作者 Tester 看板 Fixture',()),(' 標題 Example',()),(' 時間 Sun Dec 06 12:00:00 2026',()),('─'*39,()),('',())]
+    def test_sparse_standard_header_crossing_needs_two_distinct_views(self):
+        rows=self.header()+[('',()) for _ in range(50)];rows[14]=('unique sentence',());rows[35]=('later sentence',())
+        c=ScrollCapture()
+        for start,first,last in [(0,1,22),(1,2,23),(2,3,24),(3,4,25)]:c.observe(self.pack(rows[start:start+23]),first,last,False)
+        c.observe(self.pack(rows[5:28]),5,27,False);self.assertEqual(c.error,'overlap_missing')
+        c.observe(self.pack(rows[6:29]),6,28,False)
+        self.assertIsNone(c.error);self.assertEqual(c.rows,rows[:29]);self.assertEqual(c.range_reconciliations[-1]['method'],'corroborated_header_crossing')
+    def test_visual_expansion_requires_every_view_and_unique_boundary_selection(self):
+        rows=self.header()+[('body '+str(i),()) for i in range(35)]
+        rows[10]=('x'*78,());rows[20]=('y'*77,())
+        views=[(0,22,1,20),(1,23,2,21),(2,24,3,22),(17,39,16,37)]
+        c=ScrollCapture();proof=c.prove_visual_layout(rows,views)
+        self.assertEqual(proof['continuation_boundaries'],[11,21])
+        for defect in ('extent','glyph_width','header','ambiguous'):
+            changed=list(rows);observations=list(views)
+            if defect=='extent':observations[-1]=(17,39,16,36)
+            if defect=='glyph_width':changed[10]=('short',())
+            if defect=='header':changed[0]=('ordinary text',())
+            if defect=='ambiguous':observations=[(0,39,1,38)]*3
+            with self.subTest(defect=defect):self.assertIsNone(c.prove_visual_layout(changed,observations))
+        self.assertEqual(rows[10][0],'x'*78)
+    def test_dynamic_fields_are_specific_personalized_and_color_preserving(self):
+        from scroll_capture import station_control_row
+        a=(' 線上總人數 **u   20548',());b=(' 線上總人數 **u   9',())
+        self.assertEqual(station_control_row(a)[0],station_control_row(b)[0])
+        c=ScrollCapture();self.assertNotEqual(c.comparison_key(a),c.comparison_key(b));c.dynamic_clock=True
+        self.assertEqual(c.comparison_key(a),c.comparison_key(b))
+        colored=(b[0],((b[0],('f1',)),));self.assertNotEqual(c.comparison_key(a),c.comparison_key(colored))
+        for text in (' 線上總人數 **u   -1',' 正文人數   20548',' 中原標準時間 **t   12/06/2026 15:17:25 Mon'):
+            self.assertIsNone(station_control_row((text,()))[1])

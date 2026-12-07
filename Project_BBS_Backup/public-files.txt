@@ -76,3 +76,6 @@ tests/test_archive_output.py
 tests/test_download_options.py
 continuation.py
 tests/test_continuation.py
+
+ccns_digest.py
+tests/test_ccns_digest.py

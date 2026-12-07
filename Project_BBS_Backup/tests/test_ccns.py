@@ -3,6 +3,7 @@
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+from types import SimpleNamespace
 import json
 import tempfile
 import unittest
@@ -32,6 +33,41 @@ class FakeSocket:
     def settimeout(self,timeout):pass
     def sendall(self,data):self.sent.append(data)
     def close(self):pass
+
+
+class WaitPolicyTests(unittest.TestCase):
+    def waiting(self,schedule,predicate=lambda text:text.startswith('ready')):
+        clock=SimpleNamespace(now=0)
+        sock=FakeSocket();sock.pending=list(schedule)
+        sock.recv=lambda count:sock.pending.pop(0)[1]
+        events=[];session=c.CCNSSession(event=lambda name,**details:events.append((name,details)))
+        session.wire=c.TelnetWire(sock)
+        def selected(*args):
+            clock.now+=1
+            return ([sock],[],[]) if sock.pending and sock.pending[0][0]<=clock.now else ([],[],[])
+        with patch('ccns_session.time.monotonic',side_effect=lambda:clock.now),patch('ccns_session.select.select',side_effect=selected):
+            try:return session._wait(predicate,fresh=True),session,events,clock
+            except Exception as exc:exc.wait_test=(session,events,clock);raise
+    def test_slow_response_after_twelve_seconds_is_waited_for_without_resending_keys(self):
+        text,session,events,clock=self.waiting([(17,frame(['ready']))])
+        self.assertTrue(text.startswith('ready'));self.assertGreaterEqual(clock.now,17)
+        self.assertTrue(any(name=='ccns_wait_slow' for name,details in events));self.assertTrue(any(name=='ccns_wait_recovered' for name,details in events))
+        self.assertEqual(session.wire.socket.sent,[])
+    def test_no_response_and_received_unrecognized_response_have_distinct_errors(self):
+        for schedule,kind in (([],'no_response'),([(2,frame(['keep-private unsupported']))],'unrecognized_screen')):
+            with self.assertRaises(c.CCNSWaitTimeout) as caught:self.waiting(schedule)
+            session,events,clock=caught.exception.wait_test
+            self.assertEqual(caught.exception.kind,kind);self.assertGreaterEqual(clock.now,30)
+            self.assertNotIn('keep-private',str(events));self.assertEqual(bool(session.last_raw),bool(schedule))
+    def test_continuing_data_extends_wait_but_stops_at_sixty_seconds(self):
+        with self.assertRaises(c.CCNSWaitTimeout) as caught:self.waiting([(t,frame(['partial '+str(t)])) for t in (25,38,50,59)])
+        session,events,clock=caught.exception.wait_test
+        self.assertGreater(clock.now,30);self.assertLessEqual(clock.now,60)
+        self.assertEqual(sum(name=='ccns_wait_slow' for name,details in events),1)
+    def test_transport_close_remains_an_immediate_disconnect(self):
+        with self.assertRaises(c.ConnectionClosed) as caught:self.waiting([(2,b'')])
+        session,events,clock=caught.exception.wait_test
+        self.assertEqual(clock.now,2);self.assertFalse(any(name=='ccns_wait_timeout' for name,details in events))
 
 
 class ProtocolTests(unittest.TestCase):

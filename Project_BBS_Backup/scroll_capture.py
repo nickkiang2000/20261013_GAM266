@@ -24,6 +24,35 @@ def station_clock_row(row):
     return (normalized,packed),clock
 
 
+def station_control_row(row):
+    """Comparison-only keys for two explicit PTT control-code guide fields.
+
+    Caller must have observed the station's personalization footer. All literal
+    labels and paint remain significant; archived rows keep the observed value.
+    """
+    import re
+    from datetime import datetime
+    from itertools import groupby
+    text,runs=row
+    online=re.fullmatch(r' *線上總人數 \*\*u +(?P<value>[1-9][0-9]{0,8})',text)
+    clock=re.fullmatch(r' *中原標準時間 \*\*t +(?P<value>\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2} (?:Mon|Tue|Wed|Thu|Fri|Sat|Sun))',text)
+    match=online or clock
+    if not match:return row,None,None
+    value=match['value'];kind='station_online_users' if online else 'station_control_clock'
+    if clock:
+        try:
+            date=datetime.strptime(value[:19],'%m/%d/%Y %H:%M:%S')
+            if ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'][date.weekday()]!=value[-3:]:return row,None,None
+        except ValueError:return row,None,None
+    start,end=match.span('value');styles=[tuple(style) for part,style in runs for _ in part] if runs else [()]*len(text)
+    if len(styles)!=len(text) or runs and ''.join(part for part,_ in runs)!=text or len(set(styles[start:end]))!=1:return row,None,None
+    replacement='0' if online else '00/00/0000 00:00:00 Xxx'
+    normalized=text[:start]+replacement+text[end:]
+    styles=styles[:start]+[styles[start]]*len(replacement)+styles[end:]
+    packed=tuple((''.join(char for char,_ in group),style) for style,group in groupby(zip(normalized,styles),key=lambda p:p[1]))
+    return (normalized,packed if any(styles) else ()),kind,value
+
+
 def padding(row):
     text, runs = row
     return not text.strip() and not any(token.startswith('b') for _, style in runs for token in style)
@@ -151,6 +180,8 @@ class ScrollCapture:
         self.revision = 0
         self.known_markers = {}
         self.offsets = deque(maxlen=12)
+        self.counted_prefix = 0
+        self.prefix_lines = 0
         self.wrapped_lines = []
         self.first_failure = None
         self.last_accepted = None
@@ -169,6 +200,18 @@ class ScrollCapture:
         self.range_reconciliations = []
         self.sparse_probes = {}
         self.sparse_initial_seams = []
+        self.dynamic_controls = {}
+        self.layout_views = []
+        self.layout_proof = None
+        self.layout_trimmed = False
+
+    def dynamic_key(self,row):
+        if self.dynamic_clock:
+            row,value=station_clock_row(row)
+            if value:self.dynamic_observations.add(value)
+            row,kind,value=station_control_row(row)
+            if kind:self.dynamic_controls.setdefault(kind,set()).add(value)
+        return row
 
     @staticmethod
     def fold(rows):
@@ -189,15 +232,10 @@ class ScrollCapture:
         return result, continuing
 
     def comparison_key(self,row):
-        if self.dynamic_clock:
-            row,value=station_clock_row(row)
-            if value:self.dynamic_observations.add(value)
-        return painted_key(row)
+        return painted_key(self.dynamic_key(row))
 
     def row_key(self, row):
-        if self.dynamic_clock:
-            row,value=station_clock_row(row)
-            if value:self.dynamic_observations.add(value)
+        row=self.dynamic_key(row)
         text, runs = row
         marker = wrap_prefix(row)
         base = marker[0] if marker else text.rstrip(' ').removesuffix('\\')
@@ -323,6 +361,63 @@ class ScrollCapture:
                 self.sparse_initial_seams.append(dict(first=first,last=last,prior_first=prior_first,overlap=size))
                 return [(size,0)]
         votes[first]=after
+        return []
+
+    def prove_visual_layout(self,rows,views):
+        """Prove PTT's unmarked display expansion without joining/deleting rows.
+
+        The standard four-row header plus blank separator and near-edge text
+        continuations are only candidates. EVERY accepted viewport's first and
+        last source labels must determine one unique set of boundaries.
+        """
+        import re
+        from bisect import bisect_right
+        if self.layout_trimmed or len(views)<3 or len(rows)<6 or any(wrap_prefix(r) for r in rows):return None
+        if not all(re.match(r'\s*'+label+r'\s+\S',rows[i][0]) for i,label in enumerate(('作者','標題','時間'))):return None
+        if not rows[3][0].strip() or not set(rows[3][0].strip())<=set('─━═-') or not padding(rows[4]):return None
+        mandatory={4}
+        candidates=[i for i in range(5,len(rows)) if rows[i][0].strip() and rows[i-1][0].strip()
+                    and screens._cell_len(rows[i-1][0]) in (77,78,79,80)]
+        constraints={}
+        for begin,end,first,last in views:
+            if first is None or last is None or not 0<=begin<=end<len(rows) or first<1 or last<first:return None
+            for position,source in ((begin,first),(end,last)):
+                required=position+1-source-sum(p<=position for p in mandatory)
+                if required<0 or position in constraints and constraints[position]!=required:return None
+                constraints[position]=required
+        selected=[];prior=-1;count=0
+        for position,required in sorted(constraints.items()):
+            options=candidates[bisect_right(candidates,prior):bisect_right(candidates,position)];delta=required-count
+            # Choosing only some indistinguishable boundaries would be guessing.
+            if delta not in (0,len(options)):return None
+            if delta:selected.extend(options)
+            prior=position;count=required
+        if views[0][0]!=0 or views[0][2]!=1:return None
+        return dict(method='numbered_visual_layout',header_boundary=4,continuation_boundaries=selected,
+                    view_count=len(views),display_rows=len(rows),source_end=views[-1][3])
+
+    def sparse_header_seam(self,current,first,last):
+        if self.revision<3 or not self.last_range or first is None or last is None or first<=self.last_range[0]:return []
+        before=[self.comparison_key(r) for r in self.previous];after=[self.comparison_key(r) for r in current]
+        anchors={r for r in after if r[0].strip() and before.count(r)==1 and after.count(r)==1}
+        if len(anchors)!=1:return []
+        anchor=next(iter(anchors));removed=before.index(anchor)-after.index(anchor)
+        size=len(before)-removed
+        if not 0<removed<len(before)-1 or not 2<=size<=len(after) or before[-size:]!=after[:size]:return []
+        begin=len(self.rows)-size;rows=self.rows+current[size:]
+        views=self.layout_views+[(begin,len(rows)-1,first,last)]
+        proof=self.prove_visual_layout(rows,views)
+        if not proof or proof['continuation_boundaries']:return []
+        # This narrow recovery is for the observed header/separator crossing.
+        old_begin=len(self.rows)-len(self.previous)
+        if not old_begin<4<begin or removed-(first-self.last_range[0])!=1:return []
+        key=('header',tuple(before),self.last_range,anchor);votes=self.sparse_probes.setdefault(key,{})
+        for prior_first,(prior_begin,prior) in votes.items():
+            shift=begin-prior_begin
+            if first>prior_first and 0<shift<len(prior)-1 and prior[shift:]==after[:-shift]:
+                self.range_reconciliations.append(dict(method='corroborated_header_crossing',first=first,last=last,physical_prefix=removed))
+                return [(size,0)]
+        votes[first]=(begin,after)
         return []
 
     def repair_observed_edges(self, current, first, last):
@@ -529,6 +624,8 @@ class ScrollCapture:
             if not choices:
                 choices = self.initial_sparse_seam(current, first, last)
             if not choices:
+                choices = self.sparse_header_seam(current, first, last)
+            if not choices:
                 choices = self.source_advance_seam(current, first, last)
                 resolved = bool(choices)
             self.moves.append({'reported': [first, last], 'overlaps': candidates,
@@ -549,6 +646,7 @@ class ScrollCapture:
                 self.record_failure(current, first, last, self.error)
                 return
             if trim:
+                self.layout_trimmed=True
                 del self.rows[-trim:]
             self.rows.extend(current[overlap:])
             self.previous = current
@@ -560,14 +658,28 @@ class ScrollCapture:
         self.repaint_probe_repeats=0
         self.repaint_last_probe=None
         self.error = None
-        folded, pending = self.fold(self.rows)
-        difference = len(folded) - last if last is not None else None
+        if first is not None and last is not None:
+            view=(len(self.rows)-len(current),len(self.rows)-1,first,last)
+            if not self.layout_views or self.layout_views[-1]!=view:self.layout_views.append(view)
         if not at_end:
-            if last is not None and not pending and current:
-                prefix,prefix_pending=self.fold(self.rows[:-len(current)])
-                anchored=(first is not None and not prefix_pending and len(prefix)+1-first==difference and self.revision>=3)
+            # Only the current viewport can be repainted on the next move.
+            # Each display row without a wrap marker completes one source line.
+            boundary = len(self.rows) - len(current)
+            if boundary < self.counted_prefix:
+                self.counted_prefix = self.prefix_lines = 0
+            self.prefix_lines += sum(wrap_prefix(row) is None
+                                     for row in self.rows[self.counted_prefix:boundary])
+            self.counted_prefix = boundary
+            if last is not None and current and wrap_prefix(self.rows[-1]) is None:
+                difference = self.prefix_lines + sum(wrap_prefix(row) is None
+                                                     for row in self.rows[boundary:]) - last
+                anchored = (first is not None and self.revision >= 3
+                            and (not boundary or wrap_prefix(self.rows[boundary-1]) is None)
+                            and self.prefix_lines + 1 - first == difference)
                 if not padding(current[-1]) or anchored:self.offsets.append(difference)
             return
+        folded, pending = self.fold(self.rows)
+        difference = len(folded) - last if last is not None else None
         if last is None:
             # Only the recognized personalized footer reaches this path.
             # PostEnd plus an unbroken, colored screen chain provides EOF
@@ -594,8 +706,12 @@ class ScrollCapture:
         extra = folded[max(expected, 0):]
         if (pending or expected < 1 or len(folded) < expected
                 or any(not padding(row) for row in extra)):
-            self.error = 'end_line_count_mismatch'
-            return
+            proof=self.prove_visual_layout(self.rows,self.layout_views)
+            if not proof or pending or len(folded)!=len(self.rows) or self.last_range!=(first,last):
+                self.error = 'end_line_count_mismatch'
+                return
+            self.layout_proof=proof;expected=len(folded);extra=[]
+            self.expected_end_lines=expected
         # Retain harmless tail blanks in the stored body, rather than refusing
         # or deleting them just to force equality with the footer count.
         self.end_padding_rows = len(extra)
@@ -622,5 +738,6 @@ class ScrollCapture:
                 'viewport_edge_reused_rows': sorted(self.viewport_edge_reused_rows),
                 'confirmed_repaint_rows': sorted(self.confirmed_repaint_rows),
                 'blank_source_advances': self.blank_source_advances,
+                'visual_layout':self.layout_proof,'dynamic_control_values':{k:sorted(v) for k,v in self.dynamic_controls.items()},
                 'sparse_initial_seams':list(self.sparse_initial_seams),'range_reconciliations':list(self.range_reconciliations),'tail_repaint_rows':sorted(self.tail_repaint_rows),'dynamic_clock_values':sorted(self.dynamic_observations),
                 'accepted_display_rows': self.rows if self.error and self.end is not None else None}

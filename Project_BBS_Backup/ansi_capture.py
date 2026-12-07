@@ -382,8 +382,19 @@ class NumberedArticle:
                 candidate = fold_numbered_rows(rows, styled, first, count, self.wrap_markers, near_edge=True)
                 if candidate is not None and (not at_end or candidate[1] is None):
                     overlap = self._check_wrapped_window(first + self.page_line_offset, candidate[0])
+                    # A CCNS page can overlap only the unfinished last source line.
+                    # Require its exact numbered marker to be replayed and extended.
+                    repeated_pending = False
+                    if self.pending_wrap and candidate[0] and not self.page_line_offset:
+                        number, prefix = self.pending_wrap
+                        marker_key = (first, 0, str(prefix))
+                        repeated_pending = (first == number and marker_key in self.wrap_markers
+                                            and marker_key in candidate[2]
+                                            and candidate[0][0].startswith(prefix)
+                                            and bool(candidate[0][0][len(prefix):].strip()))
                     if ((self.seen == 1 and first == 1 and candidate[1] is None)
-                            or (overlap['distinct_text_anchors'] and not overlap['conflicting_rows'])):
+                            or ((overlap['distinct_text_anchors'] or repeated_pending)
+                                and not overlap['conflicting_rows'])):
                         folded = candidate
                         self.near_edge_wrap_frames += 1
             if folded is None and styled is not None and self.wrap_markers and not at_end:
