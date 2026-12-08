@@ -37,7 +37,7 @@ document.onkeydown=e=>{
  if(e.key.toLowerCase()==='f'&&toggleFields){e.preventDefault();toggleFields();return;}
  if(e.key==='?'||e.key==='/'){e.preventDefault();bbsArticleSearch(e.key==='?'?'all':'title');return;}
  const page=pages.find(p=>!p.hidden);const items=Array.from(page?.querySelectorAll('.digest-entry')||[]);let i=items.findIndex(x=>x.dataset.digestPath===position.path);
- if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();i=Math.max(0,Math.min(items.length-1,i+(e.key==='ArrowDown'?1:-1)));if(items[i]){position.path=items[i].dataset.digestPath;render();}}
+ if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();i=e.key==='ArrowDown'&&document.querySelector('.digest-ccns')&&i===items.length-1?0:Math.max(0,Math.min(items.length-1,i+(e.key==='ArrowDown'?1:-1)));if(items[i]){position.path=items[i].dataset.digestPath;render();}}
  else if(e.key==='ArrowLeft'||e.key==='Escape'){e.preventDefault();const parent=parents[position.folder];if(parent!==undefined)openFolder(parent);}
  else if(e.key==='ArrowRight'||e.key==='Enter'){e.preventDefault();items[i]?.click();}
 };render();
@@ -47,18 +47,32 @@ def export_package(folder,site,board,path,output,*,check_stop=None):
     from archive import page,SEARCH_DIALOG,INDEX_STYLE
     folder=Path(folder).resolve();output=Path(output).resolve()
     if output.is_relative_to(folder) or output.suffix.lower()!='.zip':raise ValueError('ZIP 必須輸出至來源時光庫以外的新檔案')
-    parsed=store.parse_paths(path)
-    if len(parsed)!=1:raise ValueError('請指定一個精華區資料夾數字路徑')
-    path=parsed[0]
+    paths=store.parse_paths(path)
+    if not paths:raise ValueError('請指定至少一個精華區資料夾數字路徑')
+    # Validate even explicitly requested descendants covered by another root.
+    requested=[token.strip() for token in path.replace('，',',').split(',')]
+    single=len(paths)==1
+    root_paths=set(paths)
     with closing(sqlite3.connect((folder/'articles.sqlite3').as_uri()+'?mode=ro',uri=True)) as source,closing(sqlite3.connect(':memory:')) as model:
         source.execute('BEGIN')
-        nodes=store.entries(source,site,board);root=next((n for n in nodes if n['path']==path),None)
-        if not root or root['kind']!='directory':raise ValueError('指定路徑不是本機精華區資料夾')
-        scoped=[n for n in nodes if n['path'].startswith(path+'-')]
+        nodes=store.entries(source,site,board)
+        by_path={n['path']:n for n in nodes}
+        bad=next((p for p in requested if p not in by_path or by_path[p]['kind']!='directory'),None)
+        if bad is not None:raise ValueError('指定路徑不是本機精華區資料夾：'+bad)
+        roots=[by_path[p] for p in paths]
+        root=roots[0]
+        selected_prefixes=tuple(p+'-' for p in paths)
+        scoped=[n for n in nodes if n['path'].startswith(selected_prefixes)
+                or not single and n['path'] in root_paths]
+
+        def package_parent(n):
+            if single and n['parent']==root['path'] or not single and n['path'] in root_paths:
+                return ''
+            return n['parent']
         store.schema(model);columns='site board path parent ordinal kind title marker editor source_date fingerprint status reason seen'.split()
         for n in scoped:
             if check_stop:check_stop()
-            row=dict(n,site=site,board=board,parent='' if n['parent']==path else n['parent'],seen=time.time())
+            row=dict(n,site=site,board=board,parent=package_parent(n),seen=time.time())
             model.execute('INSERT INTO digest_entries VALUES('+','.join('?' for _ in columns)+')',[row[k] for k in columns])
             if n['kind']=='directory' and n['status']=='listed':model.execute('INSERT INTO digest_directories VALUES(?,?,?,?,?)',(site,board,n['path'],1,time.time()))
             if n.get('display_title_source')=='root_i':
@@ -81,22 +95,31 @@ def export_package(folder,site,board,path,output,*,check_stop=None):
         output.parent.mkdir(parents=True,exist_ok=True)
         if output.exists():raise ValueError('輸出檔已存在，請選擇新檔名')
         with tempfile.TemporaryDirectory(prefix='bbs-package-') as temporary:
-            target=Path(temporary);position_key='bbs-digest-position:'+site+' / '+board+':package:'+path
+            target=Path(temporary);position_key='bbs-digest-position:'+site+' / '+board+':package:'+','.join(sorted(root_paths))
             count=store.export_digest(model,target,site,board,position_key=position_key,check_stop=check_stop)
             search=[]
             for file in (target/'digest').glob('*.js'):
                 payload=json.loads(file.read_text(encoding='utf-8').split('=',1)[1].rstrip(';'))
                 search=[dict(row,file='digest/'+row['file']) for row in payload]
             (target/'package-search.js').write_text('window.bbsDigestSearchData='+json.dumps(search,ensure_ascii=False)+';',encoding='utf-8')
-            parents={n['path']:'' if n['parent']==path else n['parent'] for n in scoped if n['kind']=='directory'}
-            title=site+' / '+board+' / '+path+' '+root['title']
+            parents={n['path']:package_parent(n) for n in scoped if n['kind']=='directory'}
+            heading=store.short_heading(root['path'],root['title']) if single else f'精華區（{len(roots)} 個資料夾）'
+            title=site+' / '+board+' / '+(root['path']+' '+root['title'] if single else '、'.join(paths))
             script='const storageKey='+json.dumps(position_key)+';const packageTitle='+json.dumps(title).replace('<','\\u003c')+';const parents='+json.dumps(parents)+';'+PACKAGE_KEYS
             script+='const digestCurrentTitle="";const digestSearchSource="package-search.js";'+store.DIGEST_SEARCH_KEYS.replace('本看板已保存的精華區正文','本包已保存的精華區正文')
             package_style='body{margin:0;padding:0;max-width:none;background:#000}.package-top{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:12px;box-sizing:border-box;height:40px;background:#0c0a66;padding:0 8px;font:13px/1.3 system-ui}.package-top h1{flex:1;min-width:0;font:inherit;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.package-top p{min-width:0;max-width:30%;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.package-top button{font:12px/1.3 system-ui}'
-            content='<style>'+INDEX_STYLE+package_style+'</style><header class="package-top"><h1 title="'+escape(title,quote=True)+'">'+escape(site+' / '+board+' / '+store.short_heading(path,root['title']))+'</h1><p id="package-location"></p><button type="button" onclick="bbsArticleSearch(&quot;all&quot;)">搜尋本包</button></header><div class="'+store.browser_class(site)+'" data-digest-fields="0" id="'+store.anchor(site,board)+'">'+store.render_digest_browser(model,site,board)+'</div>'
+            content='<style>'+INDEX_STYLE+package_style+'</style><header class="package-top"><h1 title="'+escape(title,quote=True)+'">'+escape(site+' / '+board+' / '+heading)+'</h1><p id="package-location"></p><button type="button" onclick="bbsArticleSearch(&quot;all&quot;)">搜尋本包</button></header><div class="'+store.browser_class(site)+'" data-digest-fields="0" id="'+store.anchor(site,board)+'">'+store.render_digest_browser(model,site,board)+'</div>'
             (target/'index.html').write_text(page(title,content+SEARCH_DIALOG,script),encoding='utf-8')
             (target/'ReadMe.html').write_text('<meta charset="utf-8"><h1>精華區離線閱讀包</h1><p>開啟 index.html。保留原始數字路徑；未下載與受限項目仍有標示。</p>',encoding='utf-8')
-            manifest=dict(format='bbs-digest-package-v1',site=site,board=board,root_path=path,title=root['title'],created=datetime.now().astimezone().isoformat(),saved_articles=count,root_status=root['status'],complete=root['complete'],items=[{k:n[k] for k in ('path','parent','kind','title','fingerprint','status')} for n in scoped])
+            complete=all(n['complete'] for n in roots)
+            items=[{k:n[k] for k in ('path','parent','kind','title','fingerprint','status')} for n in scoped]
+            manifest=dict(format='bbs-digest-package-v1' if single else 'bbs-digest-package-v2',
+                          site=site,board=board,created=datetime.now().astimezone().isoformat(),
+                          saved_articles=count,complete=complete,items=items)
+            if single:
+                manifest.update(root_path=root['path'],title=root['title'],root_status=root['status'])
+            else:
+                manifest.update(root_paths=paths,roots=[{k:n[k] for k in ('path','title','status','complete')} for n in roots])
             (target/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
             pending=output.with_name(output.name+'.'+secrets.token_hex(4)+'.tmp')
             try:
@@ -107,7 +130,7 @@ def export_package(folder,site,board,path,output,*,check_stop=None):
                 os.replace(pending,output)
             finally:
                 if pending.exists():pending.unlink()
-    return dict(file=str(output),saved_articles=count,items=len(scoped),incomplete=max(int(not root['complete']),sum(not n['complete'] for n in scoped)))
+    return dict(file=str(output),saved_articles=count,items=len(scoped),incomplete=max(sum(not n['complete'] for n in roots),sum(not n['complete'] for n in scoped)))
 
 
 def build_portal(root):
@@ -175,10 +198,12 @@ def handle(app,request,data):
         def work():
             try:
                 if action=='package':
-                    name=site+'_'+board+'_'+data.get('path','')+'_'+datetime.now().strftime('%Y%m%d-%H%M%S')+'_'+secrets.token_hex(2)+'.zip'
-                    # Validate before constructing a destination from any path token.
-                    store.parse_paths(data.get('path',''))
-                    result=export_package(folder,site,board,data.get('path',''),folder.parent/'Exports'/name,check_stop=check_stop)
+                    selection=data.get('path','')
+                    paths=store.parse_paths(selection)
+                    if not paths:raise ValueError('請指定至少一個精華區資料夾數字路徑')
+                    scope=paths[0] if len(paths)==1 and len(paths[0])<=100 else f'folders-{len(paths)}'
+                    name=site+'_'+board+'_'+scope+'_'+datetime.now().strftime('%Y%m%d-%H%M%S')+'_'+secrets.token_hex(2)+'.zip'
+                    result=export_package(folder,site,board,selection,folder.parent/'Exports'/name,check_stop=check_stop)
                     url=None
                 else:
                     result=build_portal(folder.parent);token=secrets.token_urlsafe(24);app.READERS[token]=folder.parent.resolve();url=f'/reader/{token}/index.html'

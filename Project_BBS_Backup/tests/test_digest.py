@@ -841,6 +841,30 @@ class DigestV311Tests(unittest.TestCase):
             self.assertEqual(thread.call_args.kwargs['kwargs']['confirmations'],[('1',n['fingerprint'])])
         with closing(sqlite3.connect((folder/'articles.sqlite3').as_uri()+'?mode=ro',uri=True)) as db:self.assertEqual(db.execute('select status from digest_entries').fetchone()[0],'failed')
 
+    def test_batch_confirmation_persists_and_rejects_stale_or_body_evidence(self):
+        site, board = 'CCNS', 'TestBoard'
+        nodes = [node('1'), node('2'), node('3')]
+        d.save_directory(self.db, site, board, '', nodes)
+        for entry in nodes:
+            d.status(self.db, site, board, entry['path'], 'failed', '開啟無回應')
+        first, second, body = d.entries(self.db, site, board)
+        d.record_read_started(self.db, site, board, body)
+        targets = [(entry['path'], entry['fingerprint']) for entry in (first, second)]
+        with patch('archive.export_html', return_value=0):
+            for invalid in [('2', 'outdated'), ('3', body['fingerprint'])]:
+                with self.assertRaises(ValueError):
+                    d.refresh_offline(self.db, Path(self.tmp), site, board, confirmations=[targets[0], invalid])
+                self.assertFalse(d.confirmed_empty(self.db, site, board, first))
+            d.refresh_offline(self.db, Path(self.tmp), site, board, confirmations=targets)
+        # The next online directory scan uses the same item identities.
+        d.save_directory(self.db, site, board, '', nodes)
+        saved = d.entries(self.db, site, board)
+        self.assertEqual([entry['status'] for entry in saved], ['empty', 'empty', 'failed'])
+        self.assertTrue(all(d.confirmed_empty(self.db, site, board, entry) for entry in saved[:2]))
+        self.assertFalse(saved[2]['can_confirm_title_only'])
+        d.save_directory(self.db, site, board, '', [{**nodes[0], 'title':'新項目'}, *nodes[1:]])
+        self.assertFalse(d.confirmed_empty(self.db, site, board, d.entries(self.db, site, board)[0]))
+
 
 class DigestV312Tests(unittest.TestCase):
     def setUp(self):

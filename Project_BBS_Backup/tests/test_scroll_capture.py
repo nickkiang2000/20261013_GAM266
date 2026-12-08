@@ -9,6 +9,67 @@ from scroll_capture import ScrollCapture, overlap_candidates, wrap_prefix
 
 
 class ScrollCaptureTests(unittest.TestCase):
+    def test_ccns_numbered_repaint_retains_observed_color_and_rejects_other_changes(self):
+        old=[line('before'),line('anchor 1'),line('anchor 2'),
+             line('star',('f2','hl')),line('anchor 3')]
+        for row,expected in [(line('star',('f7',)),True),
+                             (line('star',('f2',)),True),
+                             (line('star',('f1',)),False),
+                             (line('star',('f7','b3')),False),
+                             (line('different',('f7',)),False)]:
+            with self.subTest(row=row,style=row.color_runs):
+                capture=ScrollCapture()
+                capture.ccns_terminal_wrap=True
+                observe(capture,old,1,5)
+                observe(capture,[old[1],old[2],row,old[4],line('end')],2,6,True)
+                if expected:
+                    self.assertEqual(capture.result[3],('star',(('star',('f2','hl')),)))
+                    self.assertEqual(capture.range_reconciliations[-1]['method'],'ccns_foreground_repaint')
+                else:
+                    self.assertIsNone(capture.result)
+                    self.assertEqual(capture.error,'overlap_missing')
+
+    def test_two_raw_ccns_views_reject_inherited_color_and_verify_end(self):
+        from ccns_digest import CCNSDigestSession
+        from scroll_capture import visible_row
+        capture=ScrollCapture()
+        capture.ccns_terminal_wrap=True
+        yellow=('f3','hl')
+        default=('f7',)
+        first=[line('yellow headline',yellow),line('anchor 1'),line('paragraph',yellow),
+               line('anchor 2'),line('anchor 3'),line('star',yellow),line('anchor 4')]
+        second=[first[1],line('paragraph',default),*first[3:],line('anchor 5')]
+        last=[second[1],*second[2:4],line('star',default),*second[5:],line('end')]
+        observe(capture,first,1,7)
+        observe(capture,second,2,8)
+        self.assertEqual(capture.rows[2][1][0][1],yellow)
+        observe(capture,last,3,9,True)
+        self.assertEqual(capture.result[0][1][0][1],yellow)
+        self.assertEqual(capture.result[2][1][0][1],default)
+        self.assertEqual(capture.result[5][1][0][1],yellow)
+        reader=object.__new__(CCNSDigestSession)
+        status={'first':3,'last':9,'percent':100}
+        painted=[visible_row((str(row),row.color_runs)) for row in last]
+        self.assertTrue(reader.verified_reader_end(capture,(status,painted)))
+        self.assertFalse(reader.verified_reader_end(capture,(status,painted[:-1]+[('bad',())])))
+
+    def test_ccns_wrapped_start_discards_only_verified_padding(self):
+        wrapped='x'*78
+        marker=CapturedLine(wrapped+'\\',((wrapped,('f7',)),('\\',('f7','hl'))))
+        shared=[line('anchor 1'),marker,line('continuation'),line('anchor 2'),line('anchor 3')]
+        rows=[line('start'),*shared,line('')]
+        for new,padding_row,expected in [(line('--'),line(''),True),
+                                         (line('--'),line('paint',('b2',)),False)]:
+            capture=ScrollCapture()
+            capture.ccns_terminal_wrap=True
+            observe(capture,rows,1,6)
+            observe(capture,[*shared,new,padding_row],2,7)
+            if expected:
+                self.assertEqual(capture.rows[-2][0],'--')
+                self.assertEqual(capture.range_reconciliations[-1]['method'],'ccns_wrapped_start_padding')
+            else:
+                self.assertEqual(capture.error,'overlap_missing')
+
     def test_variable_scroll_retains_blanks_and_colors(self):
         rows = [line('alpha', ('f1',)), line('beta'), line(''), line('gamma'), line('delta'), line('omega')]
         capture = ScrollCapture()

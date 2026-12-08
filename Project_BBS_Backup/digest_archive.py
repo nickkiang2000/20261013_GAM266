@@ -102,6 +102,25 @@ def ccns_system_article(site,node):
 CCNS_RETRY_OPEN = '舊版 CCNS 開啟結果未確認，待重新下載'
 
 
+def review_pending(node):
+    return node['status']=='failed' or (node['status']=='discovered' and (
+        node['reason']==CCNS_RETRY_OPEN or node['reason'].startswith('權限設定項目待核對')))
+
+
+def can_confirm_title_only(site,node):
+    return (node['kind']=='article' and review_pending(node) and not node['read_started']
+            and not node['offline_versions'] and not node['recovered_locally']
+            and not ccns_system_article(site,node) and node['marker'] not in ('X',')'))
+
+
+def title_confirmation_targets(db,site,board,confirmations):
+    nodes={n['path']:n for n in entries(db,site,board)}
+    for path,fp in confirmations:
+        node=nodes.get(path)
+        if not node or node['fingerprint']!=fp or not can_confirm_title_only(site,node):
+            raise ValueError(f'{path} 已變更、已有正文證據或不適用純標題確認')
+
+
 def repair_ccns_system_empty(db,site,board):
     """Normal maintenance repairs old automatic no-response annotations only."""
     fixed=[]
@@ -339,6 +358,9 @@ def entries(db,site,board):
         n['display_title_truncated']=bool(label.endswith('…') and ((n['path'],n['fingerprint']) in clips or re.fullmatch(r'[-─━═_＝—]{3,}…',label)))
         if n['display_title_truncated']:n['display_title']=label[:-1]
         n['read_started']=(n['path'],n['fingerprint']) in evidence or (n['path'],n['fingerprint']) in saved
+        if review_pending(n):
+            n['review_pending']=True
+            n['can_confirm_title_only']=can_confirm_title_only(site,n)
     for n in reversed(rows):
         if n['kind']=='directory' and any(not child['complete'] or child.get('recovered_locally') or child.get('offline_versions') for child in children.get(n['path'],[])):n['complete']=False
     return rows
@@ -528,11 +550,18 @@ def refresh_offline(db,folder,site,board,*,force=False,confirmations=(),progress
     restoration['confirmed_restrictions']=apply_confirmed_restrictions(db,site,board,folder)
     reconcile_read_evidence(db,site,board)
     pending=pending_confirmations(db,site,board,folder)
+    if confirmations:
+        title_confirmation_targets(db,site,board,confirmations)
+        reason='使用者確認：僅標題，無正文'
+        with db:
+            db.executemany('INSERT OR REPLACE INTO digest_annotations VALUES(?,?,?,?,?)',
+                           [(site,board,path,fp,reason) for path,fp in confirmations])
+            db.executemany("UPDATE digest_entries SET status='empty',reason=? WHERE site=? AND board=? AND path=? AND fingerprint=?",
+                           [(reason,site,board,path,fp) for path,fp in confirmations])
     current={n['path']:n for n in entries(db,site,board)}
     for path,fp in pending.items():
         n=current.get(path)
         if n and n['fingerprint']==fp and n['kind']=='article' and not read_started(db,site,board,n):mark_empty(db,site,board,path,fp)
-    for path,fp in confirmations:mark_empty(db,site,board,path,fp)
     with db:
         db.execute("""UPDATE digest_entries SET status='empty',reason=(SELECT a.reason FROM digest_annotations a
             WHERE a.site=digest_entries.site AND a.board=digest_entries.board AND a.path=digest_entries.path AND a.fingerprint=digest_entries.fingerprint)
@@ -732,7 +761,7 @@ def export_digest(db,folder,site,board,*,position_key=None,check_stop=None,progr
         if standard:
             post['author']=re.split(r'\s+看[板版]\s+',re.sub(r'^\s*作者\s+','',rows[0]))[0].strip()
             post['date']=re.sub(r'^\s*時間\s+','',rows[2]).strip()
-        links=['<span class="digest-location">'+escape(n['path'])+'</span>','<a id="back" href="../index.html#'+anchor(site,board)+'">返回精華區</a>']
+        links=['<span class="digest-location">'+escape(n['path'])+'</span>','<a id="back"'+(' data-digest-ccns="1"' if site=='CCNS' else '')+' href="../index.html#'+anchor(site,board)+'">返回精華區</a>']
         if index:links.append('<a id="previous" href="'+article_name(site,board,siblings[index-1])+'">上一篇 ↑</a>')
         if index+1<len(siblings):links.append('<a id="next" href="'+article_name(site,board,siblings[index+1])+'">下一篇 ↓</a>')
         links.append('<button id="frame-view" type="button" aria-pressed="false">'+str(FRAME_ROWS)+' 行視窗</button>')

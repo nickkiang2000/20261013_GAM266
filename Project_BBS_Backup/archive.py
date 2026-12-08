@@ -291,7 +291,7 @@ for(const board of boards){
         if(e.key.toLowerCase()==='f'&&toggleFields){e.preventDefault();toggleFields();return;}
         const list=items();let i=list.findIndex(x=>x.dataset.digestPath===position.path);if(i<0)i=0;
         if(e.key==='ArrowDown'||e.key==='ArrowUp'){
-            e.preventDefault();i=Math.max(0,Math.min(list.length-1,i+(e.key==='ArrowDown'?1:-1)));position.path=list[i]?.dataset.digestPath||'';focusCurrent();
+            e.preventDefault();i=e.key==='ArrowDown'&&browser.classList.contains('digest-ccns')&&i===list.length-1?0:Math.max(0,Math.min(list.length-1,i+(e.key==='ArrowDown'?1:-1)));position.path=list[i]?.dataset.digestPath||'';focusCurrent();
         }else if(e.key==='PageDown'||e.key==='PageUp'){
             e.preventDefault();position.page+=e.key==='PageDown'?1:-1;paint();position.path=list[position.page*20]?.dataset.digestPath||'';focusCurrent();
         }else if(e.key==='ArrowRight'||e.key==='Enter'){
@@ -455,7 +455,7 @@ document.addEventListener('keydown', event => {
             movedDown = true;
             viewport.scrollTop += Math.min(distance, remaining);
         } else {
-            document.getElementById(pageForward ? 'back' : 'next')?.click();
+            document.getElementById(pageForward ? (topicBack?.dataset.digestCcns && document.getElementById('next') ? 'next' : 'back') : 'next')?.click();
         }
         return;
     }

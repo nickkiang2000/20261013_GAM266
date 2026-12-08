@@ -168,6 +168,8 @@ def overlap_candidates(previous, current):
 class ScrollCapture:
     def __init__(self):
         self.rows = []
+        self.ccns_terminal_wrap = False
+        self.ccns_previous_observed = None
         self.dynamic_clock=False;self.dynamic_observations=set();self.tail_repaint_rows=set()
         self.previous = None
         self.last_range = None
@@ -584,6 +586,110 @@ class ScrollCapture:
         self.repaint_probe_repeats=self.repaint_probe_repeats+1 if probe==self.repaint_last_probe else 1
         self.repaint_last_probe=probe
 
+    @staticmethod
+    def merge_ccns_repaint(old,new):
+        """Retain observed foreground/intensity through default-color redraws."""
+        from itertools import groupby
+
+        def cells(row):
+            return [style for value,style in row[1] for _ in value] if row[1] else [()] * len(row[0])
+
+        def foreground(style):
+            return next((t for t in style if t in ('f0','f1','f2','f3','f4','f5','f6','f7')), 'f7')
+
+        merged=[]
+        for char,a,b in zip(old[0],cells(old),cells(new)):
+            fa,fb=foreground(a),foreground(b)
+            stable=lambda style,fg:tuple(t for t in style if t not in (fg,'hl'))
+            if stable(a,fa)!=stable(b,fb):return None
+            if char==' ':
+                merged.append((char,a))
+                continue
+            if fa!=fb and 'f7' not in (fa,fb):return None
+            chosen=max((a,b),key=lambda style:(foreground(style)!='f7','hl' in style))
+            if char=='\\' and chosen!=a and (wrap_prefix(old) or wrap_prefix(new)):return None
+            merged.append((char,chosen))
+        runs=tuple((''.join(c for c,_ in group),style)
+                   for style,group in groupby(merged,key=lambda cell:cell[1]))
+        return old[0],runs
+
+    def ccns_repaint_seam(self,current,first,last,at_end):
+        if not self.ccns_terminal_wrap or not self.last_range or first is None or last is None:
+            return []
+        old_first,old_last=self.last_range
+        previous=self.previous
+        advance=first-old_first
+        if advance<=0 or last<old_last:return []
+        placements=[]
+        for size in range(3,min(len(previous),len(current)-1)+1):
+            removed=len(previous)-size
+            shared=list(zip(previous[removed:],current[:size]))
+            if any(a[0]!=b[0] for a,b in shared):continue
+            observed=self.ccns_previous_observed
+            if observed is None or len(observed)!=len(previous):continue
+            witnesses=list(zip(observed[removed:],current[:size]))
+            if len({a[0] for a,b in witnesses if a[0].strip() and painted_key(a)==painted_key(b)})<3:continue
+            prefix,pending=self.fold(previous[:removed])
+            if pending or len(prefix)!=advance:continue
+            before,before_pending=self.fold(previous)
+            after,after_pending=self.fold(current)
+            if len(before)+int(before_pending)!=old_last-old_first+1:continue
+            if len(after)+int(after_pending)!=last-first+1 or at_end and after_pending:continue
+            merged=[a if painted_key(a)==painted_key(b) else self.merge_ccns_repaint(a,b) for a,b in shared]
+            if any(row is None for row in merged):continue
+            # Two independently rendered positions can disprove a carried
+            # foreground color. Compare raw windows, not a prior merge.
+            for i,(a,b) in enumerate(witnesses):
+                if painted_key(a)==painted_key(b):
+                    merged[i]=b
+            if any(bool(wrap_prefix(a))!=bool(wrap_prefix(m)) for (a,_),m in zip(shared,merged)):continue
+            placements.append((size,merged))
+        if len(placements)!=1:return []
+        size,merged=placements[0]
+        self.rows[-size:]=merged
+        current[:size]=merged
+        self.range_reconciliations.append(dict(first=first,last=last,method='ccns_foreground_repaint'))
+        return [(size,0)]
+
+    def ccns_wrapped_start_padding(self,current,first,last):
+        previous=self.previous
+        if (not self.ccns_terminal_wrap or self.last_range is None
+                or first!=2 or self.last_range[0]!=1 or last!=self.last_range[1]+1
+                or len(previous)!=len(current) or len(previous)!=last
+                or not padding(previous[-1]) or not padding(current[-1])
+                or padding(current[-2]) or wrap_prefix(current[-2])
+                or wrap_prefix(previous[0])):
+            return []
+        if sum(wrap_prefix(row) is not None for row in previous)!=1:return []
+        before=[self.comparison_key(row) for row in previous[:-1]]
+        after=[self.comparison_key(row) for row in current]
+        expected=len(previous)-2
+        if overlap_candidates(before,after)!=[expected]:return []
+        if len({row[0] for row in after[:expected] if row[0].strip()})<3:return []
+        self.range_reconciliations.append(dict(first=first,last=last,method='ccns_wrapped_start_padding'))
+        return [(expected,1)]
+
+    def ccns_final_wrap_seam(self,current,first,last):
+        if not self.ccns_terminal_wrap or not self.last_range or first is None:
+            return []
+        old_first,old_last=self.last_range
+        previous=self.previous
+        if (first!=old_first+1 or last!=old_last or len(current)!=len(previous)
+                or len(previous)<4 or not padding(current[-1])
+                or wrap_prefix(previous[-1]) is None or current[-2]!=previous[-1]):
+            return []
+        pairs=list(zip(previous[1:],current[:-1]))
+        if any(old[0]!=new[0] for old,new in pairs):return []
+        changes=[i for i,(old,new) in enumerate(pairs) if painted_key(old)!=painted_key(new)]
+        if len(changes)>1 or any(pairs[i][0][0]!='--' for i in changes):return []
+        if len({old[0] for old,new in pairs if old==new and old[0].strip()})<2:return []
+        folded,pending=self.fold(self.rows+current[-1:])
+        if pending or len(folded)!=last:return []
+        for i in changes:
+            # The complete terminal redraw supplies the separator's color.
+            self.rows[len(self.rows)-len(previous)+i+1]=current[i]
+        return [(len(previous)-1,0)]
+
     def observe(self, styled, first, last, at_end, *, start_verified=False):
         self.result = None
         if styled is None:
@@ -592,6 +698,7 @@ class ScrollCapture:
             return
         raw = [(str(row), tuple((text, tuple(style)) for text, style in row.color_runs)) for row in styled]
         current = [visible_row(row) for row in raw]
+        ccns_observed=current[:] if self.ccns_terminal_wrap else None
         self.trailing_controls_removed += sum(len(old[0])-len(new[0]) for old, new in zip(raw, current))
         if self.previous is None:
             if first != 1 and not (start_verified and first is None and last is None):
@@ -611,6 +718,12 @@ class ScrollCapture:
             pass
         else:
             choices = self.seam(current)
+            if not choices:
+                choices=self.ccns_wrapped_start_padding(current,first,last)
+            if not choices and at_end:
+                choices=self.ccns_final_wrap_seam(current,first,last)
+            if not choices:
+                choices=self.ccns_repaint_seam(current,first,last,at_end)
             if not choices and self.repair_observed_edges(current, first, last):
                 choices = self.seam(current)
             candidates = [size for size, _ in choices]
@@ -658,6 +771,7 @@ class ScrollCapture:
         self.repaint_probe_repeats=0
         self.repaint_last_probe=None
         self.error = None
+        self.ccns_previous_observed=ccns_observed
         if first is not None and last is not None:
             view=(len(self.rows)-len(current),len(self.rows)-1,first,last)
             if not self.layout_views or self.layout_views[-1]!=view:self.layout_views.append(view)

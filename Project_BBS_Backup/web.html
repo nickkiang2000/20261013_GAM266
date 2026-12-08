@@ -44,12 +44,21 @@ input:disabled, select:disabled { opacity: .5; }
 .digest-tristate > summary { list-style: none; }
 .digest-tristate > summary::marker, .digest-tristate > summary::-webkit-details-marker { display: none; content: ""; }
 #digest-tree { overflow-anchor: none; }
+.digest-virtual-row { height:30px; box-sizing:border-box; overflow:hidden; }
+#digest-tree .digest-virtual-row .digest-line > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #digest-tree .digest-current { background: #25324d; outline: 1px solid #8196ca; }
 .ui-revision { font-size: .8em; opacity: .8; margin-left: 6px; }
 .digest-tree-root { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; }
 .digest-path-fields > label { grid-column: auto; }
 .digest-options > label { grid-column: 1 / -1; }
-.digest-all-label { display: flex; align-items: center; gap: 5px; min-height: 35px; }
+#digest-review { width:min(720px,calc(100vw - 32px)); max-height:85vh; box-sizing:border-box; background:Canvas; color:CanvasText; border:1px solid GrayText; border-radius:8px; }
+#digest-review::backdrop { background:#0009; }
+.digest-review-header,.digest-review-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
+.digest-review-header h2 { margin:0; }
+#digest-review-list { max-height:48vh; overflow:auto; margin-block:12px; }
+.digest-review-row { display:flex; gap:8px; align-items:baseline; padding:8px 0; border-bottom:1px solid GrayText; }
+.digest-review-row span { overflow-wrap:anywhere; }
+.digest-review-row small { display:block; margin-top:3px; }
 #digest-tree details { margin: 0; font: inherit; color: inherit; }
 #digest-tree .digest-line { display: flex; align-items: baseline; padding: 1px 0; gap: 6px; list-style: none; }
 #digest-tree summary::-webkit-details-marker { display: none; }
@@ -78,6 +87,16 @@ html[data-theme="light"] :is(.range-value,.folder-suffix) { background: #e7edf4;
 .download-action { display: grid; grid-template-columns: 9em minmax(0, 1fr); align-items: start;
                    gap: 8px; min-width: 0; border: 1px solid #343952; padding: 7px; }
 .download-action p { margin: 2px 0; }
+.download-actions .download-action { grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 4px 8px; padding: 4px 7px; }
+.download-actions .download-action > p { grid-column: 1; grid-row: 1; overflow-wrap: anywhere; }
+.download-actions .download-action > button { grid-column: 2; grid-row: 1; min-width: 10em; }
+.resume-actions { border: 1px solid #343952; }
+.resume-actions .download-action { border: 0; }
+.resume-actions .download-action + .download-action { border-top: 1px solid #343952; }
+html[data-theme="light"] .resume-actions, html[data-theme="light"] .resume-actions .download-action + .download-action { border-color: #98a9bc; }
+#replace-continuation { max-width: min(32em, 90vw); color: inherit; background: #151c31; }
+html[data-theme="light"] #replace-continuation { background: #f2f5fc; }
+#replace-continuation-options { display:grid; gap:6px; }
 .test-action { margin-top: 8px; }
 .settings-column { min-width:0; display:grid; gap:12px; }
 .advanced-panel { background:#10121a; border:1px solid #343952; padding:12px; margin:0; }
@@ -195,8 +214,8 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
 <fieldset id="digest-controls" class="mode-panel wide" hidden>
 <legend>精華區下載設定</legend>
 <div class="digest-path-fields">
-<label id="digest-path-label">下載數字路徑（可填多組）<input id="digest-paths" placeholder="例如 2-9, !2-9-1" title="例如 2-6；資料夾包含所有子層。下載全區請勾選全部精華區。"></label>
-<div class="digest-options"><label class="digest-all-label"><input type="checkbox" id="digest-all"> 全部下載</label><button type="button" id="digest-pending-fill">填入待查</button><button type="button" id="digest-exclude-issue" disabled>排除失敗項</button></div>
+<label id="digest-path-label">下載數字路徑（可填多組）<input id="digest-paths" placeholder="例如 2-9, !2-9-1" title="例如 2-6；資料夾包含所有子層。"></label>
+<div class="digest-options"><button type="button" id="digest-review-open">待查項目（0）</button></div>
 </div>
 
 
@@ -226,9 +245,15 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
         <button id="run" aria-describedby="new-summary">登入新下載</button>
         <p id="new-summary" class="hint destination"></p>
     </div>
-    <div class="download-action">
-        <button type="button" id="resume" aria-describedby="resume-summary" disabled>登入接續</button>
-        <p id="resume-summary" class="hint destination">選擇看板與備份目錄後查詢續傳。</p>
+    <div class="resume-actions" aria-label="接續下載">
+        <div class="download-action">
+            <button type="button" id="resume" aria-describedby="resume-summary" disabled>登入接續下載 1</button>
+            <p id="resume-summary" class="hint destination">選擇看板與備份目錄後查詢續傳。</p>
+        </div>
+        <div class="download-action">
+            <button type="button" id="resume-second" aria-describedby="resume-second-summary" disabled>登入接續下載 2</button>
+            <p id="resume-second-summary" class="hint destination">目前沒有第二筆。</p>
+        </div>
     </div>
     <div class="download-action">
         <button type="button" id="export" aria-describedby="export-hint">離線內容重整</button>
@@ -265,11 +290,12 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
         <p id="test-summary" class="hint destination"></p>
     </div>
 </div>
-<div class="advanced-feature" id="package-area" hidden><h3>精華區打包</h3><label>精華區打包資料夾<input id="package-path" placeholder="例如 2-9"></label><button type="button" id="package-export">匯出精華區 ZIP</button><p id="output-result" class="hint"></p></div>
+<div class="advanced-feature" id="package-area" hidden><h3>精華區打包</h3><label>資料夾數字路徑<input id="package-path" placeholder="例如 2-9, 4-1（逗號分隔）"></label><button type="button" id="package-export">匯出精華區 ZIP</button><p id="output-result" class="hint"></p></div>
 </details>
 </div>
 <section><div class="status-header"><h2>下載狀態</h2><button type="button" id="stop" disabled>停止</button></div>
 <p id="status" role="status">尚未開始</p>
+<button type="button" id="digest-review-result" hidden>待查項目（0）</button>
 <div class="stage"><strong>1. 下載、配色與存檔</strong>
 <progress id="progress" aria-label="下載與掃描進度" hidden></progress>
 <ol class="pipeline" aria-label="已完成的處理步驟">
@@ -287,6 +313,23 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
 <p class="destination"><a id="index-link" target="_blank" rel="noopener" hidden></a></p></div>
 <p id="timing" class="hint"></p><p id="log-path" class="hint destination"></p></section>
 </main>
+<dialog id="replace-continuation" aria-labelledby="replace-continuation-title">
+    <h2 id="replace-continuation-title">選擇要移除的接續紀錄</h2>
+    <p id="replace-continuation-context"></p>
+    <p>開始第三筆下載前，請選一筆釋出。已保存的文章仍可在備份中閱讀。</p>
+    <div id="replace-continuation-options"></div>
+    <form method="dialog"><button>取消</button></form>
+</dialog>
+<dialog id="digest-review" aria-labelledby="digest-review-title">
+    <div class="digest-review-header"><h2 id="digest-review-title">待查項目</h2><button type="button" id="digest-review-close">關閉</button></div>
+    <p id="digest-review-context"></p>
+    <div id="digest-review-list"></div>
+    <p id="digest-review-feedback" role="status"></p>
+    <div class="digest-review-actions">
+        <button type="button" id="digest-review-confirm" disabled>確認為純標題</button>
+        <button type="button" id="digest-review-retry" disabled>重試所選正文</button>
+    </div>
+</dialog>
 <aside id="notice" class="notice" hidden>
     <button type="button" id="close-notice" aria-label="關閉提醒">×</button>
     <div role="status"><strong id="notice-title"></strong><p id="notice-message"></p></div>
@@ -295,7 +338,7 @@ html[data-theme="light"] .mode-panel #digest-tree { background: #fff; }
 const form = document.getElementById('form');
 const status = document.getElementById('status');
 const start = document.getElementById('run');
-const resume = document.getElementById('resume');
+const resumeButtons = [document.getElementById('resume'), document.getElementById('resume-second')];
 const progress = document.getElementById('progress');
 const exportProgress = document.getElementById('export-progress');
 const exportButton = document.getElementById('export');
@@ -328,7 +371,7 @@ let preferenceWrites = Promise.resolve();
 let formEdited = false;
 let running = false;
 let pending = null;
-let continuationPending=null,continuationReason='正在查詢可接續任務…',continuationTicket=0,continuationTimer;
+let continuationTasks=[],continuationReason='正在查詢可接續任務…',continuationTicket=0,continuationTimer;
 let pendingTimer;
 let pendingRequest = 0;
 let issueSignature = '';
@@ -346,14 +389,13 @@ function selectedRateLimit() {
 function updateDownloadButtons() {
     const limit = selectedRateLimit();
     start.disabled = running || Boolean(limit);
-    resume.disabled = running || !continuationPending || Boolean(limit) || metadataOnly();
+    resumeButtons.forEach((button,index)=>{button.disabled=running || !continuationTasks[index] || Boolean(limit) || metadataOnly();});
     exportButton.disabled = running;
     testButton.disabled = running || Boolean(limit);
     updateRepairButtons();
     document.getElementById('shutdown-app').disabled=running;
     for(const id of ['digest-download'])document.getElementById(id).disabled=running || Boolean(limit);
     form.elements.backup_mode.disabled=running;
-    document.getElementById('digest-all').disabled=running||digestUpdateOnly();
     const status = document.getElementById('rate-status');
     status.hidden = !limit;
     if (limit) {
@@ -598,17 +640,21 @@ function pendingRange({first, last, direction, selected_indices}) {
     return direction === 'oldest' ? `${first} → ${last} · 舊到新` : `${last} → ${first} · 新到舊`;
 }
 
+function continuationSummary({config,progress},kind) {
+    const scope=kind==='digest'?((config.paths||[]).join(', ')||'全部精華區'):pendingRange(config);
+    const excludes=config.excluded_paths?.length?'排除 '+config.excluded_paths.join(', '):'';
+    const active=typeof progress.active==='object'?progress.active?.index:progress.active;
+    return [scope,backupLabel(config.backup_mode),'已處理 '+(progress.position||0)+' 項',active?'接續位置 '+active:'',excludes].filter(Boolean).join(' · ');
+}
 function showResumeSummary() {
-    if(metadataOnly()){setText('resume-summary','目前選擇僅更新；接續下載請選補齊備份或重新核對。');return;}
-    if(!continuationPending){setText('resume-summary',continuationReason);return;}
-    const {config,progress}=continuationPending;
-    const scope=contentKindValue()==='digest'?(config.all==='on'?'全部精華區':(config.paths||[]).join(', ')):(config.selected_indices?selectedRange(config.selected_indices):pendingRange({first:config.first,last:config.last,direction:config.direction}));
-    const excludes=config.excluded_paths?.length?' · 排除 '+config.excluded_paths.join(', '):'';
-    setText('resume-summary',`接續原任務：${scope}${excludes} · ${backupLabel(config.backup_mode)} · 已處理 ${progress.position||0} 項；沿用原條件，略過已處理項目。`);
+    ['resume-summary','resume-second-summary'].forEach((id,index)=>{
+        const task=continuationTasks[index];
+        setText(id,task?continuationSummary(task,contentKindValue()):index===0?continuationReason:'目前沒有第二筆。');
+    });
 }
 function checkContinuation(){
     clearTimeout(continuationTimer);const ticket=++continuationTicket;
-    continuationPending=null;continuationReason='正在查詢可接續任務…';showResumeSummary();updateDownloadButtons();
+    continuationTasks=[];continuationReason='正在查詢可接續任務…';showResumeSummary();updateDownloadButtons();
     const {site,board,folder}=form.elements,kind=contentKindValue(),scope=JSON.stringify([site.value,board.value,rootFolder(folder.value),kind]);
     if(!board.value||!board.checkValidity()||!folder.value){continuationReason='選擇看板與備份目錄後查詢接續任務。';showResumeSummary();return;}
     continuationTimer=setTimeout(async()=>{
@@ -616,8 +662,9 @@ function checkContinuation(){
             const response=await fetch('/continuation',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:JSON.stringify({site:site.value,board:board.value,folder:rootFolder(folder.value),content_kind:kind})});
             if(!response.ok)throw Error('query');const data=await response.json();
             if(ticket!==continuationTicket||scope!==JSON.stringify([site.value,board.value,rootFolder(folder.value),contentKindValue()]))return;
-            continuationPending=data.pending||null;continuationReason=data.reason||'這個看板與目錄沒有可接續任務。';
-        }catch{if(ticket!==continuationTicket)return;continuationPending=null;continuationReason='無法查詢接續進度，請確認本機服務與備份目錄。';}
+            continuationTasks=Array.isArray(data.tasks)?data.tasks:data.pending?[data.pending]:[];
+            continuationReason=data.reason||'這個看板與目錄沒有可接續任務。';
+        }catch{if(ticket!==continuationTicket)return;continuationTasks=[];continuationReason='無法查詢接續進度，請確認本機服務與備份目錄。';}
         showResumeSummary();updateDownloadButtons();
     },180);
 }
@@ -727,6 +774,24 @@ fetch('/preferences').then(response => response.json()).then(values => {
 }).catch(() => {});
 updateFormSummary();
 
+function offerContinuationReplacement(path,data,tasks) {
+    const dialog=document.getElementById('replace-continuation');
+    const options=document.getElementById('replace-continuation-options');
+    setText('replace-continuation-context',[data.site,data.board,data.folder].join(' · '));
+    options.replaceChildren(...tasks.map((task,index)=>{
+        const button=document.createElement('button');
+        button.type='button';
+        button.textContent='移除接續 '+(index+1)+' · '+continuationSummary(task,path==='/digest/start'?'digest':'articles');
+        button.onclick=()=>{
+            dialog.close();
+            send(path,{...data,replace_continuation_id:task.id});
+        };
+        return button;
+    }));
+    dialog.addEventListener('close',()=>options.replaceChildren(),{once:true});
+    if(!dialog.open)dialog.showModal();
+}
+
 async function send(path, data) {
     try {
         const response = await fetch(path, {
@@ -736,6 +801,11 @@ async function send(path, data) {
         });
         if (!response.ok) {
             const error = await response.json();
+            if(Array.isArray(error.replace_tasks)&&error.replace_tasks.length){
+                offerContinuationReplacement(path,data,error.replace_tasks);
+                checkPending();
+                return;
+            }
             showNotice('無法啟動操作', error.error || (error.no_pending ? '找不到未完成批次。'
                 : error.rate_limit ? '站方限速仍在生效，請等到頁面顯示的時間後再續傳。'
                 : response.status === 403 ? '本機程式可能已重新啟動，請重新整理頁面。'
@@ -897,15 +967,16 @@ form.addEventListener('submit', event => {
     saveForm();
     send('/start', {...data, mode: metadataOnly()?'info':'new', backup_mode:metadataOnly()?'fill':data.backup_mode});
 });
-resume.onclick = () => {
+resumeButtons.forEach((button,index)=>{button.onclick=()=>{
     const {site,board,folder,user,password}=form.elements;
-    if(!continuationPending){showNotice('無法接續',continuationReason);return;}
+    const task=continuationTasks[index];
+    if(!task){showNotice('無法接續',continuationReason);return;}
     if(![board,folder,user,password].every(field=>field.reportValidity()))return;
-    const data={mode:'continue',continuation_id:continuationPending.id,site:site.value,board:board.value,folder:rootFolder(folder.value),user:user.value,password:password.value};
-    if(contentKindValue()==='digest'){const original=continuationPending.config;digestFollowPending={context:digestContextKey(digestConfig()),previousTask:digestFollowLastState?.task_id,included:original.paths||[],excluded:original.excluded_paths||[],all:original.all==='on'||!original.paths?.length};}
+    const data={mode:'continue',continuation_id:task.id,site:site.value,board:board.value,folder:rootFolder(folder.value),user:user.value,password:password.value};
+    if(contentKindValue()==='digest'){const original=task.config;digestFollowPending={context:digestContextKey(digestConfig()),previousTask:digestFollowLastState?.task_id,included:original.paths||[],excluded:original.excluded_paths||[],all:original.all==='on'||!original.paths?.length};}
     password.value='';
     send(contentKindValue()==='digest'?'/digest/start':'/start',data);
-};
+};});
 
 testButton.onclick = () => {
     const {site, board, user, password, test_aid, test_capture_mode, test_short_terminal} = form.elements;
@@ -936,9 +1007,41 @@ exportButton.onclick = () => {
 };
 stop.onclick = () => send('/stop', {});
 
+let digestSnapshotInFlight=false;
+async function refreshDigestSnapshot(){
+    if(digestSnapshotInFlight)return;
+    digestSnapshotInFlight=true;
+    const ticket=digestTreeRequest,context=digestContextKey(digestConfig());
+    try{
+        const response=await fetch('/status?tree=1&digest='+encodeURIComponent(digestLiveVersion),{signal:AbortSignal.timeout(15000)});
+        if(!response.ok)return;
+        const tree=await response.json();
+        if(document.hidden||ticket!==digestTreeRequest||!tree.digest_context||context!==digestContextKey(digestConfig())
+            ||context!==digestContextKey(tree.digest_context))return;
+        let nodes=tree.digest_nodes;
+        const delta=tree.digest_delta;
+        if(delta?.base===digestLiveVersion&&digestLoadedContext===context){
+            if(!delta.changed.length&&!delta.removed.length){
+                digestLiveVersion=tree.task_id+':'+tree.digest_revision;
+                return;
+            }
+            const updated=new Map(currentDigestNodes.map(n=>[n.path,n]));
+            for(const path of delta.removed)updated.delete(path);
+            for(const entry of delta.changed)updated.set(entry.path,entry);
+            nodes=Array.from(updated.values()).sort((a,b)=>a.path.localeCompare(b.path,undefined,{numeric:true}));
+        }
+        if(!Array.isArray(nodes)||!nodes.length&&currentDigestNodes.length)return;
+        digestLiveVersion=tree.task_id+':'+tree.digest_revision;
+        digestLoadedContext=context;
+        renderDigestTree(nodes,true);
+    } catch { /* Status polling continues independently. */ }
+    finally{digestSnapshotInFlight=false;}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)pollStatus();});
+
 async function refresh() {
     const request = ++refreshRequest;
-    const response = await fetch('/status'+(digestLiveVersion?'?digest='+encodeURIComponent(digestLiveVersion):''));
+    const response = await fetch('/status?summary=1',{signal:AbortSignal.timeout(5000)});
     if (!response.ok) throw Error('status');
     const state = await response.json();
     if (request < refreshApplied) return;
@@ -954,7 +1057,7 @@ async function refresh() {
             showNotice(state.wait_kind === 'rate_limit' ? '站方限速' : '看板暫時關閉', state.message, waitId);
         }
     }
-    if (finished) {checkPending();if(state.operation==='digest'||state.content_kind==='digest_refresh')loadDigestTree();}
+    if (finished) checkPending();
     if(state.operation==='digest' && state.digest_progress){const d=state.digest_progress;setText('digest-summary',`目前：${d.current||'根目錄'} · 發現 ${d.discovered||0} 項（含 ${d.directories||0} 個資料夾） · 已保存正文 ${d.saved||0} 篇 · 無權限 ${d.restricted||0} 項 · 下載待查 ${d.failed||0} 篇`);}
     queueIssueNotices(state);
     showResult(state);
@@ -967,13 +1070,9 @@ async function refresh() {
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && selection.containsNode(status.closest('section'), true)) return;
     const dp=state.operation==='digest'?state.digest_progress:null;
-    lastDigestFailedPath=state.digest_last_failed_path||null;
-    lastDigestIssues=state.operation==='digest'?(state.issues||[]).filter(i=>i.stage==='精華區'):[];
-    document.getElementById('digest-exclude-issue').disabled=state.operation!=='digest'||!lastDigestIssues.length||running||digestUpdateOnly();
-    lastDigestIssueContext=state.digest_context||null;lastDigestIssueTask=state.task_id;
-    const issueScope=!lastDigestIssueContext||digestContextKey(lastDigestIssueContext)===digestContextKey(digestConfig());
-    document.getElementById('digest-exclude-issue').disabled=document.getElementById('digest-exclude-issue').disabled||!issueScope;
-    document.getElementById('digest-exclude-issue').title='從目前範圍排除本次仍失敗的文章';
+    digestReviewResultContext=state.operation==='digest'&&state.result&&!state.running&&state.digest_context
+        ?digestContextKey(state.digest_context):'';
+    updateDigestReview();
     setText(status,state.message+(state.digest_last_failed_path?'\n最後未完成：'+state.digest_last_failed_path+' · '+state.digest_last_failed_reason:'')+(state.digest_last_failed_targets?.some(p=>p!==state.digest_last_failed_path)?'\n尚未抵達指定文章：'+state.digest_last_failed_targets.join(', '):'')+(dp?`\n目前 ${dp.current||'根目錄'} · 已發現 ${dp.discovered||0} 項 · 已保存 ${dp.saved||0} 篇 · 無權限 ${dp.restricted||0} 項 · 待查 ${dp.failed||0} 篇`:''));
     progress.hidden = !state.batch_total;
     let scan = '—';
@@ -1043,14 +1142,13 @@ async function refresh() {
     const previousParent=digestFollow?.parent;
     const previousSelection=digestFollow?.selectionKey;
     const followChanged=syncDigestFollow(state);
-    if((state.operation==='digest'||state.content_kind==='digest_refresh')&&state.digest_context&&digestContextKey(state.digest_context)===digestContextKey(digestConfig())&&Array.isArray(state.digest_nodes)&&!(state.phase==='prepare'&&!state.digest_nodes.length&&currentDigestNodes.length)){
-        const version=state.task_id+':'+state.digest_revision;
-        if(version!==digestLiveVersion){digestLiveVersion=version;++digestTreeRequest;digestLoadedContext=digestContextKey(digestConfig());renderDigestTree(state.digest_nodes,true);}
-    }
+    if (!document.hidden && (state.operation==='digest'||state.content_kind==='digest_refresh')
+            && state.digest_context && digestContextKey(state.digest_context)===digestContextKey(digestConfig())
+            && state.task_id+':'+state.digest_revision!==digestLiveVersion) refreshDigestSnapshot();
     if(followChanged&&currentDigestNodes.length&&(previousParent!==digestFollow?.parent||previousSelection!==digestFollow?.selectionKey))renderDigestTree(currentDigestNodes,true);
     positionDigestFollow(followChanged);
     setText('output-result',state.operation==='output'?state.message:'');
-    for(const id of ['package-export','digest-pending-fill'])document.getElementById(id).disabled=state.running||(id==='digest-pending-fill'&&digestUpdateOnly());
+    document.getElementById('package-export').disabled=state.running;
     const digestExport=state.operation==='digest'||state.content_kind==='digest_refresh';
     const exporting=state.phase==='export';
     const exportTotal=digestExport?state.digest_export_total:state.export_total;
@@ -1091,7 +1189,6 @@ function showContentKind(){
     document.getElementById('repair-help').textContent=digest?'先查找待查文章，再將來源檔命名為「站台_看板_digest_數字路徑.ans」後預覽，例如 PTT2_NickBoy_digest_6-21-16.ans。保留原文，可無版頭。':'先查找待查文章，再選擇對應的 ANSI 檔預覽及匯入。';
     clearRepairTargets();
     document.getElementById('run').closest('.download-action').hidden=digest;
-    document.getElementById('resume').closest('.download-action').hidden=false;
     updateFormSummary();
     form.elements.start.required=!digest&&!metadataOnly();form.elements.count.required=!digest&&!metadataOnly();
     if(digest)loadDigestTree();
@@ -1147,12 +1244,12 @@ function digestFollowMode(parent,follow){
 }
 function syncDigestPreviewModes(nodes){
     if(digestFollowApplies())return;
-    const pick=digestSelection(),all=document.getElementById('digest-all').checked&&!digestUpdateOnly();
-    const signature=digestContextKey(digestConfig())+'|'+JSON.stringify([pick.included,pick.excluded,all,digestUpdateOnly(),nodes.length]);
+    const pick=digestSelection();
+    const signature=digestContextKey(digestConfig())+'|'+JSON.stringify([pick.included,pick.excluded,digestUpdateOnly(),nodes.length]);
     if(signature===digestPreviewSignature)return;
     digestPreviewSignature=signature;
     const visible=new Set();
-    for(const n of nodes)if(all||!pick.excluded.some(p=>withinDigest(n.path,p))&&pick.included.some(p=>withinDigest(n.path,p))){
+    for(const n of nodes)if(!pick.excluded.some(p=>withinDigest(n.path,p))&&pick.included.some(p=>withinDigest(n.path,p))){
         let path=n.path;while(path){visible.add(path);path=path.includes('-')?path.slice(0,path.lastIndexOf('-')):'';}
     }
     const parents=new Set(nodes.filter(n=>visible.has(n.path)).map(n=>n.parent));
@@ -1161,12 +1258,12 @@ function syncDigestPreviewModes(nodes){
     saveDigestModes();
 }
 function requestDigestFollowSelection(state,scope){
-    if(state.digest_action&&state.digest_action!=='download')return;
+    if(state.digest_action!=='download'||!state.digest_continuation_id)return;
     const key=scope+'|'+state.task_id,previous=digestFollowSelectionRequests.get(key);
     if(digestFollowSelections.has(key)||previous&&(previous.loading||Date.now()-previous.at<5000))return;
     digestFollowSelectionRequests.set(key,{loading:true,at:Date.now()});
     fetch('/continuation',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:JSON.stringify({...digestConfig(),content_kind:'digest'})})
-    .then(async response=>{if(!response.ok)return;const payload=await response.json(),config=payload.pending?.config;
+    .then(async response=>{if(!response.ok)return;const payload=await response.json(),config=payload.tasks?.find(task=>task.id===state.digest_continuation_id)?.config;
         if(!config||!Array.isArray(config.paths)||!Array.isArray(config.excluded_paths))return;
         const selection={included:config.paths,excluded:config.excluded_paths,all:config.all==='on'};
         digestFollowSelections.set(key,selection);
@@ -1238,23 +1335,20 @@ function renderDigestTree(nodes,preserve=false){
     loadDigestModes();syncDigestPreviewModes(nodes);
     const tree=document.getElementById('digest-tree'),scroll=tree.scrollTop,focused=tree.contains(document.activeElement)?document.activeElement:null;
     const focusPath=focused?.dataset.digestPath,focusToggle=focused?.dataset.digestToggle;
-    const previous=currentDigestNodes,selection=document.getElementById('digest-paths').value+'|'+document.getElementById('digest-all').checked+'|'+digestUpdateOnly();
-    const followKey=digestFollowApplies()?digestFollow.task+':'+digestFollow.parent+':'+digestFollow.selectionKey:'';
-    const modeSignature=JSON.stringify(Array.from(digestBranchModes))+'|'+followKey;
-    const annotatable=n=>n.kind==='article'&&n.status==='failed'&&!n.read_started&&/開啟無回應|未收到新畫面/.test(n.reason||'');
-    const same=preserve&&selection===digestRenderedSelection&&modeSignature===digestRenderedModes&&previous.length===nodes.length&&previous.every((n,i)=>['path','parent','kind','title','display_title','marker','fingerprint'].every(k=>n[k]===nodes[i][k])&&annotatable(n)===annotatable(nodes[i]));
-    currentDigestNodes=nodes;digestRenderedSelection=selection;digestRenderedModes=modeSignature;
-    const failedAncestors=new Set();for(const n of nodes)if(n.status==='failed'){let p=n.path;while(p){failedAncestors.add(p);p=p.includes('-')?p.slice(0,p.lastIndexOf('-')):'';}}
+    if(currentDigestNodes!==nodes)digestReviewNodes=nodes.filter(n=>n.review_pending);
+    currentDigestNodes=nodes;
+    updateDigestReview();
+    digestElements=new Map();tree.replaceChildren();
+    if(!nodes.length){tree.onscroll=null;tree.textContent='尚未取得精華區目錄。請登入並更新目錄。';return;}
+    const failedAncestors=new Set();
+    for(const n of nodes)if(n.status==='failed'){let path=n.path;while(path){failedAncestors.add(path);path=path.includes('-')?path.slice(0,path.lastIndexOf('-')):'';}}
     const hintText=n=>(n.marker==='X'?'〔僅版主〕':n.marker===')'?'〔版主／看板成員〕':'')+(n.display_reason||(n.manual_ansi&&n.status==='saved'?'已人工匯入':({saved:'已保存',listed:'目錄已核對',restricted:'目前帳號無權限',failed:'下載待查',discovered:'尚未下載',empty:'僅標題，無正文'}[n.status]||n.status)));
     function paintStatus(n,e){e.node=n;e.failed=failedAncestors.has(n.path);e.baseHint=hintText(n);e.hint.title=n.display_reason||n.reason||'';paintDigestCompletion(e);}
-    if(same&&nodes.every(n=>digestElements.has(n.path))){for(let i=0;i<nodes.length;i++){Object.assign(previous[i],nodes[i]);paintStatus(previous[i],digestElements.get(nodes[i].path));}currentDigestNodes=previous;setDigestSummary(previous);positionDigestFollow();return;}
-    digestElements=new Map();tree.replaceChildren();
-    if(!nodes.length){tree.textContent='尚未取得精華區目錄。請登入並更新目錄。';return;}
     const children=new Map();for(const n of nodes){if(!children.has(n.parent))children.set(n.parent,[]);children.get(n.parent).push(n);}
-    const displayPick=digestFollowApplies()?{included:digestFollow.included,excluded:digestFollow.excluded}:document.getElementById('digest-all').checked&&!digestUpdateOnly()?{included:[],excluded:[]}:digestSelection();
+    const displayPick=digestFollowApplies()?{included:digestFollow.included,excluded:digestFollow.excluded}:digestSelection();
     const selected=new Set(displayPick.included);loadDigestExcludes();
     const displayExcluded=new Set(displayPick.excluded);
-    const updating=digestUpdateOnly(),all=digestFollowApplies()?digestFollow.all:!updating&&document.getElementById('digest-all').checked;
+    const updating=digestUpdateOnly(),all=digestFollowApplies()&&digestFollow.all;
     const visible=new Set();for(const n of nodes){if(!Array.from(displayExcluded).some(p=>withinDigest(n.path,p))&&(all||!updating&&Array.from(selected).some(p=>withinDigest(n.path,p)))){let path=n.path;while(path){visible.add(path);path=path.includes('-')?path.slice(0,path.lastIndexOf('-')):'';}}}
     if(digestFollowApplies()){visible.clear();for(const path of digestFollowVisible(nodes,digestFollow))visible.add(path);}
     const hasSelected=parent=>(children.get(parent)||[]).some(n=>visible.has(n.path));
@@ -1266,13 +1360,21 @@ function renderDigestTree(nodes,preserve=false){
         triangle.setAttribute('points','5,2.8 14,8 5,13.2');triangle.setAttribute('fill','currentColor');triangle.setAttribute('transform','rotate('+[0,45,90][mode]+' 8 8)');svg.append(triangle);button.append(svg);button.title=['全部收合','只顯示已選項目','全部顯示'][mode];button.setAttribute('aria-label',(parent||'精華區目錄')+'：'+button.title);button.setAttribute('aria-expanded',String(mode!==0));
         button.disabled=digestFollowApplies();button.onclick=e=>{e.preventDefault();e.stopPropagation();if(digestFollowApplies())return;digestBranchModes.set(parent,mode===0?(hasSelected(parent)?1:2):mode===1?2:0);saveDigestModes();renderDigestTree(currentDigestNodes,true);};return button;
     }
-    function branch(parent,container){
-        const mode=modeFor(parent),level=document.createElement('div');level.dataset.digestLevel=parent;level.hidden=mode===0;container.append(level);let shown=0;
+    const visibleRows=[];
+    function flatten(parent,depth){
+        const mode=modeFor(parent);
+        if(mode===0)return;
         for(const n of children.get(parent)||[]){
-            const row=document.createElement('div');row.dataset.digestRow=n.path;row.style.marginLeft=parent?'16px':'0';row.hidden=mode===1&&!visible.has(n.path);if(!row.hidden)shown++;
-            const line=document.createElement(n.kind==='directory'?'details':'div');line.className=n.kind==='directory'?'digest-tristate':'';
-            if(n.kind==='directory'){line.dataset.branch=n.path;line.open=modeFor(n.path)!==0;}
-            const label=document.createElement(n.kind==='directory'?'summary':'span');label.className='digest-line';
+            if(mode===1&&!visible.has(n.path))continue;
+            visibleRows.push({n,depth});
+            if(n.kind==='directory')flatten(n.path,depth+1);
+        }
+    }
+    flatten('',0);
+    function makeRow(n,depth){
+            const row=document.createElement('div');row.dataset.digestRow=n.path;
+            row.style.paddingInlineStart=depth*16+'px';row.className='digest-virtual-row';
+            const label=document.createElement('span');label.className='digest-line';
             if(n.kind==='directory'){const toggle=makeToggle(n.path);label.append(toggle);label.onclick=e=>{if(!e.target.closest('input,button')){e.preventDefault();toggle.click();}};}
             else{const spacer=document.createElement('span');spacer.style.width='1.6em';spacer.style.flex='none';label.append(spacer);}
             const box=document.createElement('input');box.type='checkbox';box.dataset.digestPath=n.path;box.checked=all||!updating&&Array.from(selected).some(p=>withinDigest(n.path,p));box.indeterminate=box.checked?Array.from(displayExcluded).some(p=>p.startsWith(n.path+'-')):!updating&&Array.from(selected).some(p=>p.startsWith(n.path+'-'));box.checked=box.checked&&!Array.from(displayExcluded).some(p=>withinDigest(n.path,p));box.disabled=all||updating||digestFollowApplies();box.setAttribute('aria-label','選取 '+n.path+' '+(n.display_title||n.title));
@@ -1302,21 +1404,30 @@ function renderDigestTree(nodes,preserve=false){
                 document.getElementById('digest-paths').value=paths.concat(Array.from(digestExcludedPaths,p=>'!'+p)).join(', ');saveDigestExcludes();renderDigestTree(nodes,true);updateDigestConditions();
             });
 
-            const text=document.createElement('span');text.textContent=n.path+' '+(n.kind==='directory'?'◆ ':n.kind==='index'?'◎ ':'◇ ')+(n.display_title||n.title);
+            const text=document.createElement('span');text.title=n.display_title||n.title;text.textContent=n.path+' '+(n.kind==='directory'?'◆ ':n.kind==='index'?'◎ ':'◇ ')+(n.display_title||n.title);
             const completion=document.createElement('span'),hint=document.createElement('small');hint.style.marginLeft='8px';text.append(hint);const elements={completion,hint,label};paintStatus(n,elements);digestElements.set(n.path,elements);label.append(box,completion,text);
-            if(n.kind==='article'&&n.status==='failed'&&!n.read_started&&/開啟無回應|未收到新畫面/.test(n.reason||'')){
-                const confirm=document.createElement('button');confirm.type='button';confirm.textContent='確認僅標題';confirm.style.fontSize='inherit';
-                confirm.onclick=async e=>{e.stopPropagation();const response=await fetch('/digest/annotate',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:JSON.stringify({...digestConfig(),path:n.path,fingerprint:n.fingerprint})});const result=await response.json();if(!response.ok){showNotice('無法確認項目',result.error||'項目可能已變更');return;}showNotice('正在離線內容重整',n.path+' · '+n.title+'；完成後更新狀態');await loadDigestTree();};
-                text.append(' ',confirm);
-            }
-            line.append(label);row.append(line);level.append(row);if(n.kind==='directory')branch(n.path,line);
-        }
-        if(mode===1&&!shown){const message=document.createElement('small');message.textContent='本層沒有已選項目';level.append(message);}
+            row.append(label);return row;
     }
     const header=document.createElement('div');header.className='digest-tree-root';header.append(makeToggle(''),document.createTextNode('精華區目錄'));
-    tree.append(header);branch('',tree);
-    digestRenderedModes=JSON.stringify(Array.from(digestBranchModes))+'|'+(digestFollowApplies()?digestFollow.task+':'+digestFollow.parent+':'+digestFollow.selectionKey:'');
-    tree.scrollTop=scroll;
+    const top=document.createElement('div'),windowRows=document.createElement('div'),bottom=document.createElement('div');
+    tree.append(header,top,windowRows,bottom);
+    const rowHeight=30,buffer=8;
+    let currentStart=-1,currentEnd=-1;
+    function paintWindow(){
+        const start=Math.min(visibleRows.length,Math.max(0,Math.floor((tree.scrollTop-header.offsetHeight)/rowHeight)-buffer));
+        const end=Math.min(visibleRows.length,start+Math.ceil((tree.clientHeight||360)/rowHeight)+buffer*2);
+        if(start===currentStart&&end===currentEnd)return;
+        currentStart=start;currentEnd=end;
+        top.style.height=start*rowHeight+'px';bottom.style.height=(visibleRows.length-end)*rowHeight+'px';
+        digestElements=new Map();
+        windowRows.replaceChildren(...visibleRows.slice(start,end).map(({n,depth})=>makeRow(n,depth)));
+        positionDigestFollow();
+    }
+    bottom.style.height=visibleRows.length*rowHeight+'px';
+    tree.onscroll=paintWindow;
+    const followIndex=digestFollowApplies()?visibleRows.findIndex(({n})=>n.path===digestFollow.path):-1;
+    tree.scrollTop=followIndex>=0&&(!preserve||Math.abs(followIndex*rowHeight-scroll)>tree.clientHeight*2)?Math.max(0,followIndex*rowHeight-tree.clientHeight*.4):scroll;
+    paintWindow();
     const target=focusPath?Array.from(tree.querySelectorAll('input[data-digest-path]')).find(e=>e.dataset.digestPath===focusPath):focusToggle!==undefined?Array.from(tree.querySelectorAll('[data-digest-toggle]')).find(e=>e.dataset.digestToggle===focusToggle):null;
     if(target&&target.getClientRects().length)target.focus({preventScroll:true});
     else if(focusPath){let parent=focusPath.includes('-')?focusPath.slice(0,focusPath.lastIndexOf('-')):'';for(;;){const fallback=Array.from(tree.querySelectorAll('[data-digest-toggle]')).find(e=>e.dataset.digestToggle===parent&&e.getClientRects().length);if(fallback){fallback.focus({preventScroll:true});break;}if(!parent)break;parent=parent.includes('-')?parent.slice(0,parent.lastIndexOf('-')):'';}}
@@ -1332,71 +1443,129 @@ async function loadDigestTree(){
         const response=await fetch('/digest/tree',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:JSON.stringify(data)});
         const payload=await response.json();if(!response.ok)throw Error(payload.error||'無法取得本機目錄');
         if(ticket===digestTreeRequest&&digestContextKey(data)===digestContextKey(digestConfig())){const preserve=digestLoadedContext===digestContextKey(data);digestLoadedContext=digestContextKey(data);const input=document.getElementById('digest-paths');if(!input.value.trim())input.value=getSetting('localStorage',digestSelectionKey())||'';loadDigestExcludes();renderDigestTree(payload.nodes,preserve);updateDigestConditions();}
-    }catch(error){setText('digest-summary',error.message);digestLoadedContext='';}
+    }catch(error){
+        if(ticket!==digestTreeRequest||digestContextKey(data)!==digestContextKey(digestConfig()))return;
+        setText('digest-summary',error.message);digestLoadedContext='';updateDigestReview();
+    }
 }
 async function launchDigest(action){
     for(const name of ['board','folder','user','password'])if(!form.elements[name].reportValidity())return;
     const update=digestUpdateOnly();
-    const all=!update&&document.getElementById('digest-all').checked;
-    if(update&&!all)action='scan';
-    const paths=action==='root'||all||update?'':document.getElementById('digest-paths').value.trim();
-    if(action==='download' && !all && !paths && digestUpdateOnly())action='scan';
-    if(action==='download' && !all && !paths){showNotice('請指定下載範圍','請填寫或勾選數字路徑，例如 2-6；要備份全部時，請明確勾選「全部下載」。');return;}
-    if(paths && !paths.split(/[,，]/).every(p=>/^!?\s*[1-9][0-9]*(?:-[1-9][0-9]*){0,31}$/.test(p.trim()))){showNotice('數字路徑格式不符','例如 2-6,2-2；全部精華區請留空。');return;}
+    if(update)action='scan';
+    const paths=action==='download'?document.getElementById('digest-paths').value.trim():'';
+    if(action==='download'&&!paths){showNotice('請指定下載範圍','請填寫或勾選數字路徑，例如 2-6, 4-1。');return;}
+    if(paths && !paths.split(/[,，]/).every(p=>/^!?\s*[1-9][0-9]*(?:-[1-9][0-9]*){0,31}$/.test(p.trim()))){showNotice('數字路徑格式不符','例如 2-6, 2-2。');return;}
     if(paths){const pick=digestSelection();if(!pick.included.length||pick.excluded.some(e=>!pick.included.some(q=>withinDigest(e,q)))){showNotice('數字路徑格式不符','排除條件必須位於指定下載範圍內，例如 2-9, !2-9-1');return;}}
     saveDigestExcludes();
-    const data={...digestConfig(),action,paths,excluded_paths:'',all:all?'on':'',user:form.elements.user.value,password:form.elements.password.value,backup_mode:update?'recheck':form.elements.backup_mode.value,update_directory:digestUpdateOnly()?'on':''};
-    const followPick=digestSelection();digestFollowPending={context:digestContextKey(digestConfig()),previousTask:digestFollowLastState?.task_id,included:all||update?[]:followPick.included,excluded:all||update?[]:followPick.excluded,all:all||update};
+    const data={...digestConfig(),action,paths,excluded_paths:'',user:form.elements.user.value,password:form.elements.password.value,backup_mode:update?'recheck':form.elements.backup_mode.value,update_directory:update?'on':''};
+    const followPick=digestSelection();digestFollowPending={context:digestContextKey(digestConfig()),previousTask:digestFollowLastState?.task_id,included:update?[]:followPick.included,excluded:update?[]:followPick.excluded,all:update};
     form.elements.password.value='';saveForm();await send('/digest/start',data);
 }
 function updateDigestConditions(){
-    const update=digestUpdateOnly(),all=!update&&document.getElementById('digest-all').checked;
-    const input=document.getElementById('digest-paths');input.disabled=all||update;
-    document.getElementById('digest-all').disabled=running||update;
-    document.getElementById('digest-pending-fill').disabled=update;
+    const update=digestUpdateOnly();
+    document.getElementById('digest-paths').disabled=update;
+    updateDigestReview();
     document.getElementById('digest-download').textContent=update?'登入更新':'登入新下載';
-    const excludes=(!all&&!update&&digestExcludedPaths.size)?' · 排除 '+Array.from(digestExcludedPaths).join(',')+'（含所有子層）':'';
-    const selection=all?'全部可存取精華區':update?(form.elements.site.value==='CCNS'?'索引清單更新（不巡訪子目錄、不下載一般正文）':'全區目錄更新（不下載一般正文）'):(digestSelection().included.join(', ')||'尚未指定數字路徑')+'（含所有子層）';
+    const excludes=(!update&&digestExcludedPaths.size)?' · 排除 '+Array.from(digestExcludedPaths).join(',')+'（含所有子層）':'';
+    const selection=update?(form.elements.site.value==='CCNS'?'索引清單更新（不巡訪子目錄、不下載一般正文）':'全區目錄更新（不下載一般正文）'):(digestSelection().included.join(', ')||'尚未指定數字路徑')+'（含所有子層）';
     setText('digest-conditions',`${selection}${excludes} · ${backupLabel(form.elements.backup_mode.value)} · ${rootFolder(form.elements.folder.value)}\\${form.elements.site.value}_${form.elements.board.value}`);
 }
-for(const id of ['digest-all'])document.getElementById(id).addEventListener('change',()=>{updateDigestConditions();renderDigestTree(currentDigestNodes);});
 document.getElementById('digest-paths').addEventListener('input',()=>{loadDigestExcludes();saveDigestExcludes();updateDigestConditions();renderDigestTree(currentDigestNodes);});
 for(const name of ['site','board','folder','backup_mode'])form.elements[name].addEventListener('change',()=>{updateDigestConditions();if(name==='backup_mode'){updateFormSummary();updateDownloadButtons();renderDigestTree(currentDigestNodes);}});
-let lastDigestIssues=[],lastDigestFailedPath=null,lastDigestIssueContext=null,lastDigestIssueTask=null;
-function applyDigestIssuePaths(value,reveal=false){document.getElementById('content-kind').value='digest';document.getElementById('digest-all').checked=false;if(metadataOnly())form.elements.backup_mode.value='fill';document.getElementById('digest-paths').value=value;if(reveal)revealDigestSelection(value.split(/[,，]/).map(p=>p.trim()).filter(p=>p&&!p.startsWith('!')));showContentKind();loadDigestExcludes();saveDigestExcludes();renderDigestTree(currentDigestNodes);updateDigestConditions();}
-document.getElementById('digest-pending-fill').onclick=async()=>{
-    const button=document.getElementById('digest-pending-fill');button.disabled=true;
-    try{
-        const context=digestContextKey(digestConfig());await loadDigestTree();
-        if(context!==digestContextKey(digestConfig())||digestLoadedContext!==context)throw Error('目錄尚未更新，請再試一次');
-        const all=currentDigestNodes.filter(n=>n.kind==='article'&&(n.status==='failed'||n.status==='discovered'&&(n.reason||'').startsWith('權限設定項目待核對'))&&!Array.from(digestExcludedPaths).some(p=>withinDigest(n.path,p)));
-        if(!all.length){showNotice('沒有可填入的待查文章','目前沒有待查文章，或皆位於排除範圍內。');return;}
-        // Exact paths already omit excluded descendants; do not append orphan ! clauses.
-        applyDigestIssuePaths(all.map(n=>n.path).join(', '),true);
-    }catch(error){showNotice('無法填入待查',error.message);}finally{button.disabled=running||digestUpdateOnly();}
+const digestReview=document.getElementById('digest-review');
+const digestReviewResult=document.getElementById('digest-review-result');
+const digestReviewList=document.getElementById('digest-review-list');
+const digestReviewConfirm=document.getElementById('digest-review-confirm');
+const digestReviewRetry=document.getElementById('digest-review-retry');
+const digestReviewSelection=new Map();
+const noDigestReviewNodes=[];
+let digestReviewNodes=[],digestReviewRendered=null,digestReviewResultContext='',digestReviewBusy=false;
+
+function selectedDigestReviewNodes() {
+    if(digestLoadedContext!==digestContextKey(digestConfig()))return [];
+    return digestReviewNodes.filter(node=>digestReviewSelection.get(node.path)===node.fingerprint);
+}
+function updateDigestReviewActions() {
+    const selected=selectedDigestReviewNodes();
+    const busy=running||digestReviewBusy;
+    digestReviewConfirm.disabled=busy||!selected.length||selected.some(node=>!node.can_confirm_title_only);
+    digestReviewRetry.disabled=busy||!selected.length;
+    setText(digestReviewRetry,selected.some(node=>node.kind==='directory')?'重試所選項目':'重試所選正文');
+}
+function updateDigestReview() {
+    const context=digestContextKey(digestConfig());
+    const loaded=digestLoadedContext===context;
+    const nodes=loaded?digestReviewNodes:noDigestReviewNodes;
+    const label='待查項目（'+(loaded?nodes.length:'—')+'）';
+    setText('digest-review-open',label);
+    setText(digestReviewResult,label);
+    digestReviewResult.hidden=contentKind.value!=='digest'||context!==digestReviewResultContext;
+    if(!digestReview.open)return;
+    updateDigestReviewActions();
+    if(digestReviewRendered===nodes)return;
+    digestReviewRendered=nodes;
+    const known=new Map(nodes.map(node=>[node.path,node.fingerprint]));
+    for(const [path,fp] of digestReviewSelection)if(known.get(path)!==fp)digestReviewSelection.delete(path);
+    const rows=document.createDocumentFragment();
+    for(const node of nodes){
+        const row=document.createElement('label');row.className='digest-review-row';
+        const box=document.createElement('input');box.type='checkbox';
+        box.checked=digestReviewSelection.get(node.path)===node.fingerprint;
+        box.onchange=()=>{
+            if(box.checked)digestReviewSelection.set(node.path,node.fingerprint);
+            else digestReviewSelection.delete(node.path);
+            updateDigestReviewActions();
+        };
+        const title=document.createElement('span');
+        title.textContent=node.path+' · '+(node.display_title||node.title||'（無標題文字）');
+        const reason=document.createElement('small');
+        reason.textContent=[node.reason||'下載待查',node.read_started?'已讀到正文，只能重試':node.can_confirm_title_only?'可確認為純標題':''].filter(Boolean).join(' · ');
+        title.append(reason);row.append(box,title);rows.append(row);
+    }
+    digestReviewList.replaceChildren(rows);
+    if(!nodes.length)digestReviewList.textContent=loaded?'這份備份目前沒有待查項目。':'尚未載入這份備份的待查清單。';
+}
+async function openDigestReview() {
+    const data=digestConfig();
+    if(!form.elements.board.reportValidity()||!form.elements.folder.reportValidity())return;
+    digestReviewSelection.clear();
+    digestReviewRendered=null;
+    setText('digest-review-context',data.site+' · '+data.board+' · '+data.folder);
+    setText('digest-review-feedback',running?'可先查看清單，等目前工作完成後即可操作。':'');
+    digestReview.showModal();
+    updateDigestReview();
+    await loadDigestTree();
+    if(digestReview.open&&digestLoadedContext!==digestContextKey(data))setText('digest-review-feedback','無法讀取清單，請確認看板及備份目錄後重試。');
+}
+document.getElementById('digest-review-open').onclick=openDigestReview;
+digestReviewResult.onclick=openDigestReview;
+document.getElementById('digest-review-close').onclick=()=>digestReview.close();
+digestReviewRetry.onclick=()=>{
+    const paths=selectedDigestReviewNodes().map(node=>node.path);
+    if(running||digestReviewBusy||!paths.length)return;
+    form.elements.backup_mode.value='fill';
+    const input=document.getElementById('digest-paths');
+    input.value=paths.join(', ');
+    revealDigestSelection(paths);loadDigestExcludes();saveDigestExcludes();
+    renderDigestTree(currentDigestNodes,true);updateDigestConditions();updateFormSummary();updateDownloadButtons();
+    digestReview.close();input.focus();
+    showNotice('已填入待查路徑','請選擇「登入新下載」以重試所選項目。');
 };
-document.getElementById('digest-exclude-issue').onclick=async()=>{
-    const button=document.getElementById('digest-exclude-issue'),scope=digestContextKey(digestConfig()),task=lastDigestIssueTask;
-    if(lastDigestIssueContext&&digestContextKey(lastDigestIssueContext)!==scope){showNotice('無法排除失敗項','目前選擇的看板或備份目錄與該批下載不同。');return;}
-    button.disabled=true;
+digestReviewConfirm.onclick=async()=>{
+    const selected=selectedDigestReviewNodes();
+    if(running||digestReviewBusy||!selected.length||selected.some(node=>!node.can_confirm_title_only))return;
+    digestReviewBusy=true;updateDigestReviewActions();
+    setText('digest-review-feedback','正在送出確認…');
     try{
-        await loadDigestTree();
-        if(scope!==digestContextKey(digestConfig())||task!==lastDigestIssueTask||digestLoadedContext!==scope)throw Error('工作或目錄已變動，請重新確認');
-        const lookup=new Map(currentDigestNodes.map(n=>[n.path,n]));
-        const failed=Array.from(new Set(lastDigestIssues.map(i=>String(i.index)))).filter(path=>{const n=lookup.get(path);return n&&n.kind!=='directory'&&n.status==='failed';});
-        const pick=digestSelection();let included=document.getElementById('digest-all').checked?currentDigestNodes.filter(n=>!n.parent).map(n=>n.path):pick.included.slice();
-        let excluded=pick.excluded.slice(),changed=0;
-        for(const path of failed){
-            if(excluded.some(p=>withinDigest(path,p))||!included.some(p=>withinDigest(path,p)))continue;
-            included=included.filter(p=>!withinDigest(p,path));
-            if(included.some(p=>withinDigest(path,p)))excluded.push(path);
-            changed++;
-        }
-        if(!changed){showNotice('沒有需要排除的文章','本次沒有仍失敗且包含在目前下載範圍內的文章。');return;}
-        excluded=Array.from(new Set(excluded)).filter(p=>included.some(parent=>withinDigest(p,parent)));
-        applyDigestIssuePaths(included.concat(excluded.map(p=>'!'+p)).join(', '));
-        showNotice('已排除失敗項',`已從下載範圍排除 ${changed} 篇；保留其他項目，尚未啟動下載。`);
-    }catch(error){showNotice('無法排除失敗項',error.message);}finally{button.disabled=running||!lastDigestIssues.length||digestUpdateOnly();}
+        const items=selected.map(({path,fingerprint})=>({path,fingerprint}));
+        const response=await fetch('/digest/annotate',{method:'POST',headers:{'Content-Type':'application/json','X-Token':'__TOKEN__'},body:JSON.stringify({...digestConfig(),items})});
+        const result=await response.json();
+        if(!response.ok)throw Error(result.error||'無法確認所選項目，請重新查詢清單。');
+        digestReview.close();
+        showNotice('已開始確認純標題',result.message);
+        await pollStatus();
+    }catch(error){setText('digest-review-feedback',error.message);}
+    finally{digestReviewBusy=false;updateDigestReviewActions();}
 };
 
 document.getElementById('digest-download').onclick=()=>launchDigest('download');

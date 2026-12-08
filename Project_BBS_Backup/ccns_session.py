@@ -11,6 +11,15 @@ import time
 import pyte
 from pyte import modes
 from wcwidth import wcwidth
+
+
+def ccns_character_width(char):
+    """CCNS draws a double-byte Big5-UAO character in two cells."""
+    return 2 if len(char.encode('big5uao', errors='replace'))==2 else max(0,wcwidth(char))
+
+
+def ccns_cell_width(text):
+    return sum(map(ccns_character_width,text))
 from PyPtt import screens as _registered_codecs
 from board_session import BoardNavigationError
 from local_state import save_reading_capture
@@ -110,7 +119,7 @@ class Terminal(pyte.Screen):
         # Unicode classifies them as ambiguous-width. Keep that station width.
         for original in data:
             char = original.translate(self.g1_charset if self.charset else self.g0_charset)
-            width = 2 if len(original.encode('big5uao', errors='replace')) == 2 else wcwidth(original)
+            width = ccns_character_width(original)
             if width <= 0:
                 continue
             if self.cursor.x == self.columns:

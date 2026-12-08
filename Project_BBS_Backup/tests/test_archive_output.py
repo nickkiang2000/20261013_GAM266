@@ -41,8 +41,30 @@ class OutputTests(unittest.TestCase):
                     if '://' in href:continue
                     path=href.split('#')[0].split('?')[0]
                     self.assertIn(posixpath.normpath(posixpath.join(posixpath.dirname(name),path)),names)
+    def test_multi_folder_zip_contains_each_root_and_deduplicates_descendants(self):
+        with closing(app.database(self.folder)) as db:
+            d.save_directory(db,'PTT2','Sample','',[node('1',title='outside private title'),
+                             node('2','directory','Package root'),node('3','directory','Second root')])
+            d.save_directory(db,'PTT2','Sample','3',[node('3-1')])
+            n=next(n for n in d.entries(db,'PTT2','Sample') if n['path']=='3-1')
+            d.save_body(db,'PTT2','Sample',n,dict(title=n['title'],full_content='second package body',ansi_lines={},
+                                               ansi_coverage={'total':1,'matched':1},ansi_diagnostics={'reached_end':True}))
+        before=self.hashes();dest=self.root/'combined.zip'
+        result=out.export_package(self.folder,'PTT2','Sample','2，3,2-2,2',dest)
+        self.assertEqual(self.hashes(),before)
+        self.assertEqual(result['saved_articles'],3)
+        with zipfile.ZipFile(dest) as z:
+            manifest=json.loads(z.read('manifest.json'))
+            self.assertEqual(manifest['root_paths'],['2','3'])
+            self.assertEqual([row['path'] for row in manifest['items']],['2','2-1','2-2','2-2-1','2-3','3','3-1'])
+            index=z.read('index.html').decode()
+            self.assertIn('Package root',index)
+            self.assertIn('Second root',index)
+            self.assertIn('second package body',z.read('package-search.js').decode())
+            self.assertFalse(any('OUTSIDE_SECRET' in z.read(name).decode() for name in z.namelist()))
+
     def test_zip_rejects_nonfolder_invalid_path_and_existing_output(self):
-        for path in ('1','../2','2,3'):
+        for path in ('1','../2','2,3','2,2-1','2,,3'):
             with self.assertRaises(ValueError):out.export_package(self.folder,'PTT2','Sample',path,self.root/'bad.zip')
         dest=self.root/'existing.zip';dest.write_bytes(b'keep')
         with self.assertRaises(ValueError):out.export_package(self.folder,'PTT2','Sample','2',dest)

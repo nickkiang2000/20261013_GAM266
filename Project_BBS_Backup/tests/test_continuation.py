@@ -22,6 +22,32 @@ class ContinuationTests(unittest.TestCase):
   t=Mock();t.screen=listing_screen(nodes);t.scan.return_value=nodes;t.read_paths=set();t.session._screen.return_value=t.screen;t.is_dir.return_value=True
   t.open.return_value=('article','');t.read.return_value=dict(full_content='body',title='Fixture',ansi_coverage={'total':1,'matched':1},ansi_diagnostics={'reached_end':True},ansi_lines={'0':[['body',['f7']]]})
   return t
+ def test_legacy_migration_preserves_tasks_and_progress_for_both_download_types(self):
+  file=self.root/'articles.sqlite3'
+  with closing(sqlite3.connect(file)) as db:
+   db.execute('CREATE TABLE download_continuations(site TEXT,board TEXT,kind TEXT,id TEXT,config TEXT,progress TEXT,completed INTEGER,updated REAL,PRIMARY KEY(site,board,kind))')
+   db.execute('CREATE TABLE continuation_items(task TEXT,path TEXT,fingerprint TEXT,PRIMARY KEY(task,path))')
+   for kind,config,progress in (
+       ('digest',dict(paths=['14','15-5','16'],excluded_paths=['14-1'],backup_mode='fill'),dict(position=2,active='14-5')),
+       ('articles',dict(first=10,last=20,direction='oldest',backup_mode='recheck'),dict(position=1,anchor=dict(index=10,aid='fixture')))):
+    db.execute('INSERT INTO download_continuations VALUES(?,?,?,?,?,?,0,?)',('CCNS','Fixture',kind,'old-'+kind,json.dumps(config),json.dumps(progress),1))
+   db.execute("INSERT INTO continuation_items VALUES('old-digest','14-2','fixture')")
+   db.commit()
+   for kind in ('digest','articles'):
+    before=continuation.pending(self.root,'CCNS','Fixture',kind)
+    newer=continuation.Cursor(db,'CCNS','Fixture',kind,dict(backup_mode='fill'))
+    tasks=continuation.pending_all(self.root,'CCNS','Fixture',kind)
+    self.assertEqual([task['id'] for task in tasks],[before['id'],newer.id])
+    original=continuation.Cursor(db,'CCNS','Fixture',kind,task_id=before['id'])
+    self.assertEqual(original.config,before['config'])
+    self.assertEqual(original.progress,before['progress'])
+    if kind=='digest':self.assertEqual(original.items,{'14-2':'fixture'})
+    with self.assertRaises(ValueError):continuation.Cursor(db,'CCNS','Fixture',kind)
+    with self.assertRaises(ValueError):continuation.Cursor(db,'CCNS','Fixture',kind,replace_id='stale')
+    replacement=continuation.Cursor(db,'CCNS','Fixture',kind,replace_id=newer.id)
+    self.assertEqual(continuation.pending_all(self.root,'CCNS','Fixture',kind)[0],before)
+    replacement.finish()
+    self.assertEqual(continuation.pending_all(self.root,'CCNS','Fixture',kind),[before])
  def test_digest_resume_retries_interrupted_article_but_never_reopens_processed_items(self):
   db=sqlite3.connect(':memory:');self.addCleanup(db.close);store.schema(db);nodes=[node('1'),node('2'),node('3')];t=self.transport(nodes)
   cursor=continuation.Cursor(db,'PTT2','NickBoy','digest',dict(paths=[],backup_mode='fill'))
@@ -89,7 +115,8 @@ class ContinuationTests(unittest.TestCase):
    config=thread.call_args.kwargs['args'][1]
    self.assertEqual((config['paths'],config['excluded_paths'],config['backup_mode'],config['all']),(['2'],['2-1'],'fill',''))
   data['continuation_id']='stale-task'
-  with self.assertRaises(ValueError):digest_jobs.handle(app,request,data)
+  digest_jobs.handle(app,request,data)
+  self.assertEqual(request.reply.call_args.args[0],409)
 
 if __name__=='__main__':unittest.main()
 

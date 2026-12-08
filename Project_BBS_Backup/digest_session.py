@@ -476,6 +476,9 @@ class DigestSession:
     def seek_reader_start(self):
         self.send(HOME+command.refresh,reader)
 
+    def verified_reader_end(self,capture,view):
+        return False
+
     def confirm_reader_end(self):
         self.send(END+command.refresh,reader)
 
@@ -499,6 +502,7 @@ class DigestSession:
         if resume is None and (initial['page']!=1 or initial['first'] not in (None,0,1)):raise ValueError('無法確認文章起點')
         if resume is not None:
             capture=resume
+        capture.ccns_terminal_wrap=getattr(self,'ccns_terminal_wrap',False)
         furthest=len(capture.rows)
         last_progress=time.monotonic()
         try:
@@ -576,7 +580,9 @@ class DigestSession:
                             return dict(first=status['first'],last=status['last'],percent=status['percent'],rows=rows)
                         self.event('digest_end_check',path=node['path'],reason=reason,views=[describe(view) for view in observations])
                     single=resume is None and step==0 and (first==1 and last is not None and not personal or status['page']==1 and status['total']==1)
-                    if not single:
+                    if self.verified_reader_end(capture,original):
+                        pass
+                    elif not single:
                         self.send(command.up,reader);earlier=snapshot();observations.append(earlier)
                         numbered_round_trip=(all(numbered_tail_covered(capture,v) for v in (original,endpoint,earlier))
                             and earlier[0]['first']<endpoint[0]['first'])
